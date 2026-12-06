@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/AlirezaDelkhahi/tunssh/internal/crypto"
@@ -23,6 +24,8 @@ import (
 	"github.com/AlirezaDelkhahi/tunssh/internal/splitroute"
 	"github.com/AlirezaDelkhahi/tunssh/internal/sshclient"
 	"github.com/AlirezaDelkhahi/tunssh/internal/sysproxy"
+	"github.com/AlirezaDelkhahi/tunssh/internal/vless"
+	"github.com/google/uuid"
 )
 
 const (
@@ -60,35 +63,49 @@ type HostKeyPinDTO struct {
 
 // ProfileView exposes non-secret profile metadata and secret presence flags to the UI.
 type ProfileView struct {
-	ID               string         `json:"id"`
-	Name             string         `json:"name"`
-	Host             string         `json:"host"`
-	Port             int            `json:"port"`
-	Username         string         `json:"username"`
-	AuthType         string         `json:"auth_type"`
-	PinnedHostKey    *HostKeyPinDTO `json:"pinned_host_key"`
-	BypassIranLAN    bool           `json:"bypass_iran_lan"`
-	PreferredMode    string         `json:"preferred_mode"`
-	HasSecret        bool           `json:"has_secret"`
-	HasKeyPassphrase bool           `json:"has_key_passphrase"`
-	CreatedAt        string         `json:"created_at"`
-	UpdatedAt        string         `json:"updated_at"`
+	ID               string               `json:"id"`
+	Name             string               `json:"name"`
+	Host             string               `json:"host"`
+	Port             int                  `json:"port"`
+	Protocol         string               `json:"protocol"`
+	Username         string               `json:"username"`
+	AuthType         string               `json:"auth_type"`
+	PinnedHostKey    *HostKeyPinDTO       `json:"pinned_host_key"`
+	VLESS            *profile.VLESSConfig `json:"vless,omitempty"`
+	BypassIranLAN    bool                 `json:"bypass_iran_lan"`
+	PreferredMode    string               `json:"preferred_mode"`
+	HasSecret        bool                 `json:"has_secret"`
+	HasKeyPassphrase bool                 `json:"has_key_passphrase"`
+	CreatedAt        string               `json:"created_at"`
+	UpdatedAt        string               `json:"updated_at"`
 }
 
 // SaveProfileRequest carries create/update profile parameters from the UI modal.
 type SaveProfileRequest struct {
-	ID                  string `json:"id"`
-	Name                string `json:"name"`
-	Host                string `json:"host"`
-	Port                int    `json:"port"`
-	Username            string `json:"username"`
-	AuthType            string `json:"auth_type"`
-	BypassIranLAN       bool   `json:"bypass_iran_lan"`
-	PreferredMode       string `json:"preferred_mode"`
-	Password            string `json:"password"`
-	PrivateKey          string `json:"private_key"`
-	KeyPassphrase       string `json:"key_passphrase"`
-	KeepExistingSecrets bool   `json:"keep_existing_secrets"`
+	ID                  string               `json:"id"`
+	Name                string               `json:"name"`
+	Host                string               `json:"host"`
+	Port                int                  `json:"port"`
+	Protocol            string               `json:"protocol,omitempty"`
+	Username            string               `json:"username"`
+	AuthType            string               `json:"auth_type"`
+	BypassIranLAN       bool                 `json:"bypass_iran_lan"`
+	PreferredMode       string               `json:"preferred_mode"`
+	Password            string               `json:"password"`
+	PrivateKey          string               `json:"private_key"`
+	KeyPassphrase       string               `json:"key_passphrase"`
+	VLESSUUID           string               `json:"vless_uuid,omitempty"`
+	VLESS               *profile.VLESSConfig `json:"vless,omitempty"`
+	KeepExistingSecrets bool                 `json:"keep_existing_secrets"`
+}
+
+// ParsedVLESSDTO holds parsed server endpoint, UUID, display name, and VLESS transport parameters.
+type ParsedVLESSDTO struct {
+	Name      string              `json:"name"`
+	Host      string              `json:"host"`
+	Port      int                 `json:"port"`
+	VLESSUUID string              `json:"vless_uuid"`
+	VLESS     profile.VLESSConfig `json:"vless"`
 }
 
 // MappedErrorDTO describes an actionable Iran-aware error banner for the UI.
@@ -143,11 +160,15 @@ type ProxyCapabilitiesDTO struct {
 	DesktopEnv    string `json:"desktop_env"`
 }
 
-// ShareInspectDTO returns unencrypted envelope metadata for an sshtun://v1/ share link.
+// ShareInspectDTO returns unencrypted envelope metadata for an sshtun://v1/ or vless:// share link.
 type ShareInspectDTO struct {
 	Version    int    `json:"version"`
 	Mode       string `json:"mode"`
 	HasHostKey bool   `json:"has_host_key"`
+	Protocol   string `json:"protocol,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Host       string `json:"host,omitempty"`
+	Port       int    `json:"port,omitempty"`
 }
 
 // BootstrapStateDTO holds the initial application state loaded by the UI on mount.
@@ -168,6 +189,7 @@ type Config struct {
 	Profiles            profile.ProfileStore
 	Secrets             profile.SecretStore
 	Engine              sshclient.Engine
+	VLESSEngine         vless.Engine
 	NewProxy            func(dialer proxy.Dialer, cfg proxy.Config) (ProxyController, error)
 	ProxyConfig         proxy.Config
 	SysProxy            sysproxy.SystemProxyManager
@@ -192,6 +214,7 @@ type AppService struct {
 	profiles            profile.ProfileStore
 	secrets             profile.SecretStore
 	engine              sshclient.Engine
+	vlessEngine         vless.Engine
 	newProxy            func(dialer proxy.Dialer, cfg proxy.Config) (ProxyController, error)
 	proxyConfig         proxy.Config
 	sysProxy            sysproxy.SystemProxyManager
@@ -213,6 +236,7 @@ type AppService struct {
 	mu              sync.Mutex
 	lifecycleCtx    context.Context
 	unsubEngine     func()
+	unsubVLESS      func()
 	statsStop       chan struct{}
 	statsDone       chan struct{}
 	connectSeq      uint64
@@ -220,6 +244,7 @@ type AppService struct {
 	inDialSeq       uint64
 	dialCancel      context.CancelFunc
 	activeProfileID string
+	activeProtocol  profile.Protocol
 	activeMode      string
 	activeBypass    bool
 	activeProxy     ProxyController
@@ -308,10 +333,16 @@ func NewAppService(cfg Config) (*AppService, error) {
 		enablePersistentTUN = EnablePersistentTUNAccess
 	}
 
+	vlessEngine := cfg.VLESSEngine
+	if vlessEngine == nil {
+		vlessEngine = vless.NewClient()
+	}
+
 	return &AppService{
 		profiles:            cfg.Profiles,
 		secrets:             cfg.Secrets,
 		engine:              cfg.Engine,
+		vlessEngine:         vlessEngine,
 		newProxy:            newProxy,
 		proxyConfig:         proxyCfg,
 		sysProxy:            cfg.SysProxy,
@@ -354,13 +385,16 @@ func (s *AppService) Startup(ctx context.Context) {
 	s.mu.Unlock()
 
 	unsub := s.engine.Subscribe(s.handleEngineSnapshot)
+	unsubVLESS := s.vlessEngine.Subscribe(s.handleVLESSSnapshot)
 
 	s.mu.Lock()
 	if s.statsStop == statsStop {
 		s.unsubEngine = unsub
+		s.unsubVLESS = unsubVLESS
 	} else {
 		s.mu.Unlock()
 		unsub()
+		unsubVLESS()
 		return
 	}
 	s.mu.Unlock()
@@ -416,6 +450,8 @@ func (s *AppService) stopRuntimeLoops(ctx context.Context) {
 	s.mu.Lock()
 	unsub := s.unsubEngine
 	s.unsubEngine = nil
+	unsubVLESS := s.unsubVLESS
+	s.unsubVLESS = nil
 	statsStop := s.statsStop
 	statsDone := s.statsDone
 	s.statsStop = nil
@@ -424,6 +460,9 @@ func (s *AppService) stopRuntimeLoops(ctx context.Context) {
 
 	if unsub != nil {
 		unsub()
+	}
+	if unsubVLESS != nil {
+		unsubVLESS()
 	}
 	if statsStop != nil {
 		close(statsStop)
@@ -544,7 +583,6 @@ func (s *AppService) SaveProfile(req SaveProfileRequest) (ProfileView, error) {
 	}
 
 	reqID := strings.TrimSpace(req.ID)
-	authType := profile.AuthType(strings.TrimSpace(req.AuthType))
 	prefMode := profile.TunnelMode(strings.TrimSpace(req.PreferredMode))
 	if prefMode == "" {
 		prefMode = profile.ModeProxy
@@ -568,57 +606,117 @@ func (s *AppService) SaveProfile(req SaveProfileRequest) (ProfileView, error) {
 		}
 	}
 
-	var finalSecrets profile.ProfileSecrets
-	if req.KeepExistingSecrets {
-		if !hasExisting {
-			return ProfileView{}, fmt.Errorf("%w: cannot keep existing secrets for a new profile", profile.ErrInvalidProfile)
-		}
-		switch authType {
-		case profile.AuthPassword:
-			if existingSec.Password == "" {
-				return ProfileView{}, fmt.Errorf("%w: password is required", profile.ErrInvalidProfile)
-			}
-		case profile.AuthKey:
-			if strings.TrimSpace(existingSec.PrivateKey) == "" {
-				return ProfileView{}, fmt.Errorf("%w: private key is required", profile.ErrInvalidProfile)
-			}
-		default:
-			return ProfileView{}, fmt.Errorf("%w: unsupported auth_type %q", profile.ErrInvalidProfile, req.AuthType)
-		}
-		finalSecrets = existingSec
-	} else {
-		switch authType {
-		case profile.AuthPassword:
-			if req.Password == "" {
-				return ProfileView{}, fmt.Errorf("%w: password is required", profile.ErrInvalidProfile)
-			}
-			finalSecrets = profile.ProfileSecrets{Password: req.Password}
-		case profile.AuthKey:
-			trimmedKey := strings.TrimSpace(req.PrivateKey)
-			if trimmedKey == "" {
-				return ProfileView{}, fmt.Errorf("%w: private key is required", profile.ErrInvalidProfile)
-			}
-			finalSecrets = profile.ProfileSecrets{
-				PrivateKey:    trimmedKey,
-				KeyPassphrase: req.KeyPassphrase,
-			}
-		default:
-			return ProfileView{}, fmt.Errorf("%w: unsupported auth_type %q", profile.ErrInvalidProfile, req.AuthType)
-		}
+	rawProto := strings.ToLower(strings.TrimSpace(req.Protocol))
+	var proto profile.Protocol
+	switch {
+	case rawProto == "" && !hasExisting:
+		proto = profile.ProtocolSSH
+	case rawProto == "" && hasExisting:
+		proto = existing.EffectiveProtocol()
+	default:
+		proto = profile.Protocol(rawProto)
+	}
+	if proto != profile.ProtocolSSH && proto != profile.ProtocolVLESS {
+		return ProfileView{}, fmt.Errorf("%w: unsupported protocol %q", profile.ErrInvalidProfile, req.Protocol)
+	}
+	if hasExisting && proto != existing.EffectiveProtocol() {
+		return ProfileView{}, fmt.Errorf("%w: cannot change profile protocol from %q to %q", profile.ErrInvalidProfile, existing.EffectiveProtocol(), proto)
 	}
 
-	toSave := profile.Profile{
-		ID:            reqID,
-		Name:          strings.TrimSpace(req.Name),
-		Host:          strings.TrimSpace(req.Host),
-		Port:          req.Port,
-		Username:      strings.TrimSpace(req.Username),
-		AuthType:      authType,
-		BypassIranLAN: req.BypassIranLAN,
-		PreferredMode: prefMode,
-	}
-	if hasExisting {
-		toSave.PinnedHostKey = existing.Clone().PinnedHostKey
+	var (
+		finalSecrets profile.ProfileSecrets
+		toSave       profile.Profile
+	)
+
+	switch proto {
+	case profile.ProtocolVLESS:
+		if req.VLESS == nil {
+			return ProfileView{}, fmt.Errorf("%w: vless config is required", profile.ErrInvalidProfile)
+		}
+		if req.KeepExistingSecrets {
+			if !hasExisting {
+				return ProfileView{}, fmt.Errorf("%w: cannot keep existing secrets for a new profile", profile.ErrInvalidProfile)
+			}
+			if strings.TrimSpace(existingSec.VLESSUUID) == "" {
+				return ProfileView{}, fmt.Errorf("%w: vless_uuid is required", profile.ErrInvalidProfile)
+			}
+			finalSecrets = existingSec
+		} else {
+			trimmedUUID := strings.TrimSpace(req.VLESSUUID)
+			if trimmedUUID == "" {
+				return ProfileView{}, fmt.Errorf("%w: vless_uuid is required", profile.ErrInvalidProfile)
+			}
+			parsedUUID, err := uuid.Parse(trimmedUUID)
+			if err != nil {
+				return ProfileView{}, fmt.Errorf("%w: invalid vless_uuid: %v", profile.ErrInvalidProfile, err)
+			}
+			finalSecrets = profile.ProfileSecrets{VLESSUUID: parsedUUID.String()}
+		}
+		toSave = profile.Profile{
+			ID:            reqID,
+			Name:          strings.TrimSpace(req.Name),
+			Host:          strings.TrimSpace(req.Host),
+			Port:          req.Port,
+			Protocol:      profile.ProtocolVLESS,
+			VLESS:         req.VLESS.Clone(),
+			BypassIranLAN: req.BypassIranLAN,
+			PreferredMode: prefMode,
+		}
+
+	case profile.ProtocolSSH:
+		authType := profile.AuthType(strings.TrimSpace(req.AuthType))
+		if req.KeepExistingSecrets {
+			if !hasExisting {
+				return ProfileView{}, fmt.Errorf("%w: cannot keep existing secrets for a new profile", profile.ErrInvalidProfile)
+			}
+			switch authType {
+			case profile.AuthPassword:
+				if existingSec.Password == "" {
+					return ProfileView{}, fmt.Errorf("%w: password is required", profile.ErrInvalidProfile)
+				}
+			case profile.AuthKey:
+				if strings.TrimSpace(existingSec.PrivateKey) == "" {
+					return ProfileView{}, fmt.Errorf("%w: private key is required", profile.ErrInvalidProfile)
+				}
+			default:
+				return ProfileView{}, fmt.Errorf("%w: unsupported auth_type %q", profile.ErrInvalidProfile, req.AuthType)
+			}
+			finalSecrets = existingSec
+		} else {
+			switch authType {
+			case profile.AuthPassword:
+				if req.Password == "" {
+					return ProfileView{}, fmt.Errorf("%w: password is required", profile.ErrInvalidProfile)
+				}
+				finalSecrets = profile.ProfileSecrets{Password: req.Password}
+			case profile.AuthKey:
+				trimmedKey := strings.TrimSpace(req.PrivateKey)
+				if trimmedKey == "" {
+					return ProfileView{}, fmt.Errorf("%w: private key is required", profile.ErrInvalidProfile)
+				}
+				finalSecrets = profile.ProfileSecrets{
+					PrivateKey:    trimmedKey,
+					KeyPassphrase: req.KeyPassphrase,
+				}
+			default:
+				return ProfileView{}, fmt.Errorf("%w: unsupported auth_type %q", profile.ErrInvalidProfile, req.AuthType)
+			}
+		}
+
+		toSave = profile.Profile{
+			ID:            reqID,
+			Name:          strings.TrimSpace(req.Name),
+			Host:          strings.TrimSpace(req.Host),
+			Port:          req.Port,
+			Protocol:      profile.ProtocolSSH,
+			Username:      strings.TrimSpace(req.Username),
+			AuthType:      authType,
+			BypassIranLAN: req.BypassIranLAN,
+			PreferredMode: prefMode,
+		}
+		if hasExisting {
+			toSave.PinnedHostKey = existing.Clone().PinnedHostKey
+		}
 	}
 
 	saved, err := s.profiles.Save(ctx, toSave)
@@ -640,7 +738,7 @@ func (s *AppService) SaveProfile(req SaveProfileRequest) (ProfileView, error) {
 	if err := s.refreshScrubberSecrets(ctx); err != nil {
 		s.logger.Warn("Failed to refresh scrubber after saving profile", "profile_id", saved.ID, "err", err)
 	}
-	s.logger.Info("Saved SSH profile", "profile_id", saved.ID, "name", saved.Name, "host", saved.Host, "port", saved.Port)
+	s.logger.Info("Saved profile", "profile_id", saved.ID, "protocol", saved.EffectiveProtocol(), "name", saved.Name, "host", saved.Host, "port", saved.Port)
 	return toProfileView(saved, finalSecrets), nil
 }
 
@@ -650,7 +748,8 @@ func (s *AppService) DeleteProfile(profileID string) error {
 	if s.secrets.IsLocked() {
 		return profile.ErrVaultLocked
 	}
-	if _, err := s.profiles.Get(ctx, profileID); err != nil {
+	p, err := s.profiles.Get(ctx, profileID)
+	if err != nil {
 		return err
 	}
 
@@ -675,7 +774,7 @@ func (s *AppService) DeleteProfile(profileID string) error {
 	if err := s.refreshScrubberSecrets(ctx); err != nil {
 		s.logger.Warn("Failed to refresh scrubber after deleting profile", "profile_id", profileID, "err", err)
 	}
-	s.logger.Info("Deleted SSH profile", "profile_id", profileID)
+	s.logger.Info("Deleted profile", "profile_id", profileID, "protocol", p.EffectiveProtocol())
 	return nil
 }
 
@@ -685,6 +784,9 @@ func (s *AppService) ClearHostKey(profileID string) (ProfileView, error) {
 	p, err := s.profiles.Get(ctx, profileID)
 	if err != nil {
 		return ProfileView{}, err
+	}
+	if p.EffectiveProtocol() == profile.ProtocolVLESS {
+		return ProfileView{}, fmt.Errorf("%w: host key pinning applies only to SSH profiles", profile.ErrInvalidProfile)
 	}
 	p.PinnedHostKey = nil
 	saved, err := s.profiles.Save(ctx, p)
@@ -707,6 +809,21 @@ func (s *AppService) ForgetHostKey(profileID string) (ProfileView, error) {
 	return s.ClearHostKey(profileID)
 }
 
+// ParseVLESSURI parses and validates a vless:// share URI without persisting it.
+func (s *AppService) ParseVLESSURI(uri string) (ParsedVLESSDTO, error) {
+	parsed, err := vless.ParseURI(uri)
+	if err != nil {
+		return ParsedVLESSDTO{}, err
+	}
+	return ParsedVLESSDTO{
+		Name:      parsed.Name,
+		Host:      parsed.Host,
+		Port:      parsed.Port,
+		VLESSUUID: parsed.UUID,
+		VLESS:     parsed.Config,
+	}, nil
+}
+
 // TrustHostKeyAndConnect pins algorithm and sha256 onto profileID and reconnects using the active or preferred mode.
 func (s *AppService) TrustHostKeyAndConnect(profileID string, algorithm string, sha256 string) error {
 	alg := strings.TrimSpace(algorithm)
@@ -719,6 +836,9 @@ func (s *AppService) TrustHostKeyAndConnect(profileID string, algorithm string, 
 	p, err := s.profiles.Get(ctx, profileID)
 	if err != nil {
 		return err
+	}
+	if p.EffectiveProtocol() == profile.ProtocolVLESS {
+		return fmt.Errorf("%w: host key pinning applies only to SSH profiles", profile.ErrInvalidProfile)
 	}
 	p.PinnedHostKey = &profile.HostKeyPin{
 		Algorithm: alg,
@@ -778,7 +898,8 @@ func (s *AppService) Connect(profileID string, mode string) error {
 		return err
 	}
 
-	if refreshErr := s.refreshScrubberSecrets(baseCtx, sec.Password, sec.PrivateKey, sec.KeyPassphrase); refreshErr != nil {
+	proto := prof.EffectiveProtocol()
+	if refreshErr := s.refreshScrubberSecrets(baseCtx, sec.Password, sec.PrivateKey, sec.KeyPassphrase, sec.VLESSUUID); refreshErr != nil {
 		s.logger.Warn("Failed to refresh all scrubber secrets prior to connect", "profile_id", prof.ID, "err", refreshErr)
 	}
 
@@ -790,6 +911,8 @@ func (s *AppService) Connect(profileID string, mode string) error {
 	s.activeProxy = nil
 	prevTUN := s.activeTUN
 	s.activeTUN = false
+	prevProtocol := s.activeProtocol
+	s.activeProtocol = proto
 	dialCtx, dialCancel := context.WithCancel(baseCtx)
 	s.dialCancel = dialCancel
 	s.inDialSeq = mySeq
@@ -829,6 +952,11 @@ func (s *AppService) Connect(profileID string, mode string) error {
 		_ = s.stopAndCompleteTUN(stopCtx)
 		stopCancel()
 	}
+	if prevProtocol != "" && prevProtocol != proto {
+		stopCtx, stopCancel := boundedCleanupCtx(defaultOpTimeout)
+		_ = s.disconnectEngineForProtocol(stopCtx, prevProtocol)
+		stopCancel()
+	}
 
 	if err := dialCtx.Err(); err != nil || !s.isConnectSeqCurrent(mySeq) {
 		return context.Canceled
@@ -838,6 +966,45 @@ func (s *AppService) Connect(profileID string, mode string) error {
 		return s.connectTUN(prof, sec, mySeq, dialCtx)
 	}
 	return s.connectProxy(prof, sec, mySeq, dialCtx, baseCtx)
+}
+
+func cloneOrDefaultVLESS(cfg *profile.VLESSConfig) profile.VLESSConfig {
+	if cfg == nil {
+		return profile.VLESSConfig{}
+	}
+	return *cfg.Clone()
+}
+
+func (s *AppService) buildVLESSConnectConfig(prof profile.Profile, sec profile.ProfileSecrets) vless.ConnectConfig {
+	return vless.ConnectConfig{
+		ProfileID:   prof.ID,
+		Host:        prof.Host,
+		Port:        prof.Port,
+		UUID:        sec.VLESSUUID,
+		VLESS:       cloneOrDefaultVLESS(prof.VLESS),
+		DialTimeout: s.dialTimeout,
+	}
+}
+
+func (s *AppService) snapshotForProtocol(proto profile.Protocol) normalizedEngineSnapshot {
+	if proto == profile.ProtocolVLESS {
+		return normalizeVLESSSnapshot(s.vlessEngine.Snapshot())
+	}
+	return normalizeSSHSnapshot(s.engine.Snapshot())
+}
+
+func (s *AppService) disconnectEngineForProtocol(ctx context.Context, proto profile.Protocol) error {
+	if proto == profile.ProtocolVLESS {
+		return s.vlessEngine.Disconnect(ctx)
+	}
+	return s.engine.Disconnect(ctx)
+}
+
+func connectFailPrefix(proto profile.Protocol) string {
+	if proto == profile.ProtocolVLESS {
+		return "VLESS connection failed"
+	}
+	return "SSH connection failed"
 }
 
 func (s *AppService) buildSSHConnectConfig(prof profile.Profile, sec profile.ProfileSecrets) sshclient.ConnectConfig {
@@ -873,17 +1040,33 @@ func (s *AppService) connectProxy(
 	dialCtx context.Context,
 	baseCtx context.Context,
 ) error {
-	connectCfg := s.buildSSHConnectConfig(prof, sec)
-	s.logger.Info("Connecting to SSH server...", "profile_id", prof.ID, "host", prof.Host, "port", prof.Port, "mode", profile.ModeProxy)
+	proto := prof.EffectiveProtocol()
+	var (
+		dialer proxy.Dialer
+		err    error
+	)
+	if proto == profile.ProtocolVLESS {
+		connectCfg := s.buildVLESSConnectConfig(prof, sec)
+		s.logger.Info("Connecting to VLESS server...", "profile_id", prof.ID, "host", prof.Host, "port", prof.Port, "mode", profile.ModeProxy)
+		err = s.vlessEngine.Connect(dialCtx, connectCfg)
+		dialer = s.vlessEngine
+	} else {
+		connectCfg := s.buildSSHConnectConfig(prof, sec)
+		s.logger.Info("Connecting to SSH server...", "profile_id", prof.ID, "host", prof.Host, "port", prof.Port, "mode", profile.ModeProxy)
+		err = s.engine.Connect(dialCtx, connectCfg)
+		dialer = s.engine
+	}
 
-	if err := s.engine.Connect(dialCtx, connectCfg); err != nil {
+	if err != nil {
 		s.clearInDial(mySeq)
 		if !s.isConnectSeqCurrent(mySeq) || dialCtx.Err() != nil {
 			return context.Canceled
 		}
-		snap := s.engine.Snapshot()
-		s.emitHostKeyPromptIfPresent(prof, snap, err)
-		s.logMappedError("SSH connection failed", prof, snap, err)
+		snap := s.snapshotForProtocol(proto)
+		if proto == profile.ProtocolSSH {
+			s.emitHostKeyPromptIfPresent(prof, snap, err)
+		}
+		s.logMappedError(connectFailPrefix(proto), prof, snap, err)
 		s.emitter.Emit("tunnel:status", s.buildStatusDTO())
 		return err
 	}
@@ -892,10 +1075,10 @@ func (s *AppService) connectProxy(
 		return context.Canceled
 	}
 
-	proxyCtrl, err := s.newProxy(s.engine, s.proxyConfig)
+	proxyCtrl, err := s.newProxy(dialer, s.proxyConfig)
 	if err != nil {
 		s.clearInDial(mySeq)
-		s.rollbackFailedProxyStart(mySeq, nil)
+		s.rollbackFailedProxyStart(mySeq, proto, nil)
 		s.logger.Error("Failed to initialize local proxy server", "profile_id", prof.ID, "err", err)
 		s.emitter.Emit("tunnel:status", s.buildStatusDTO())
 		return err
@@ -905,7 +1088,7 @@ func (s *AppService) connectProxy(
 		if !s.isConnectSeqCurrent(mySeq) || dialCtx.Err() != nil {
 			return context.Canceled
 		}
-		s.rollbackFailedProxyStart(mySeq, nil)
+		s.rollbackFailedProxyStart(mySeq, proto, nil)
 		s.logger.Error("Failed to start local proxy server", "profile_id", prof.ID, "err", err)
 		s.emitter.Emit("tunnel:status", s.buildStatusDTO())
 		return err
@@ -921,7 +1104,7 @@ func (s *AppService) connectProxy(
 	socksHost, socksPort, err := parseBoundAddr(proxyCtrl.SOCKSAddr(), sysproxy.DefaultLoopbackHost)
 	if err != nil {
 		s.clearInDial(mySeq)
-		s.rollbackFailedProxyStart(mySeq, proxyCtrl)
+		s.rollbackFailedProxyStart(mySeq, proto, proxyCtrl)
 		s.logger.Error("Invalid bound SOCKS5 listener address", "profile_id", prof.ID, "err", err)
 		s.emitter.Emit("tunnel:status", s.buildStatusDTO())
 		return err
@@ -929,7 +1112,7 @@ func (s *AppService) connectProxy(
 	httpHost, httpPort, err := parseBoundAddr(proxyCtrl.HTTPAddr(), sysproxy.DefaultLoopbackHost)
 	if err != nil {
 		s.clearInDial(mySeq)
-		s.rollbackFailedProxyStart(mySeq, proxyCtrl)
+		s.rollbackFailedProxyStart(mySeq, proto, proxyCtrl)
 		s.logger.Error("Invalid bound HTTP listener address", "profile_id", prof.ID, "err", err)
 		s.emitter.Emit("tunnel:status", s.buildStatusDTO())
 		return err
@@ -951,14 +1134,14 @@ func (s *AppService) connectProxy(
 			stopCtx, stopCancel := boundedCleanupCtx(defaultOpTimeout)
 			_ = proxyCtrl.Stop(stopCtx)
 			stopCancel()
-			s.cleanupIfStale(mySeq)
+			s.cleanupIfStale(mySeq, proto)
 			return context.Canceled
 		}
 		cleanCtx, cleanCancel := boundedCleanupCtx(defaultOpTimeout)
 		_ = proxyCtrl.Stop(cleanCtx)
 		_ = s.restorer.RestoreProxySession(cleanCtx)
 		if s.isConnectSeqCurrent(mySeq) {
-			_ = s.engine.Disconnect(cleanCtx)
+			_ = s.disconnectEngineForProtocol(cleanCtx, proto)
 		}
 		cleanCancel()
 		s.logger.Error("Failed to apply OS system proxy", "profile_id", prof.ID, "err", beginErr)
@@ -980,7 +1163,7 @@ func (s *AppService) connectProxy(
 			_ = s.restorer.RestoreProxySession(cleanCtx)
 		}
 		if disconnAfter {
-			_ = s.engine.Disconnect(cleanCtx)
+			_ = s.disconnectEngineForProtocol(cleanCtx, proto)
 		}
 		cleanCancel()
 		return context.Canceled
@@ -998,6 +1181,7 @@ func (s *AppService) connectProxy(
 	s.logger.Info(
 		fmt.Sprintf("Connected to %s:%d (SOCKS5 :%d, HTTP :%d).", prof.Host, prof.Port, socksPort, httpPort),
 		"profile_id", prof.ID,
+		"protocol", proto,
 	)
 	s.emitter.Emit("tunnel:status", s.buildStatusDTO())
 	return nil
@@ -1009,7 +1193,12 @@ func (s *AppService) connectTUN(
 	mySeq uint64,
 	dialCtx context.Context,
 ) error {
-	s.logger.Info("Connecting to SSH server...", "profile_id", prof.ID, "host", prof.Host, "port", prof.Port, "mode", profile.ModeTUN)
+	proto := prof.EffectiveProtocol()
+	if proto == profile.ProtocolVLESS {
+		s.logger.Info("Connecting to VLESS server...", "profile_id", prof.ID, "host", prof.Host, "port", prof.Port, "mode", profile.ModeTUN)
+	} else {
+		s.logger.Info("Connecting to SSH server...", "profile_id", prof.ID, "host", prof.Host, "port", prof.Port, "mode", profile.ModeTUN)
+	}
 
 	vpsIP, err := s.resolvePeerIP(dialCtx, prof.Host)
 	if err == nil && !vpsIP.IsValid() {
@@ -1020,7 +1209,7 @@ func (s *AppService) connectTUN(
 		if !s.isConnectSeqCurrent(mySeq) || dialCtx.Err() != nil {
 			return context.Canceled
 		}
-		s.logMappedError("Failed to resolve VPS peer IP for Full TUN mode", prof, s.engine.Snapshot(), err)
+		s.logMappedError("Failed to resolve VPS peer IP for Full TUN mode", prof, s.snapshotForProtocol(proto), err)
 		s.emitter.Emit("tunnel:status", s.buildStatusDTO())
 		return err
 	}
@@ -1041,7 +1230,7 @@ func (s *AppService) connectTUN(
 		return err
 	}
 	if !s.isConnectSeqCurrent(mySeq) || dialCtx.Err() != nil {
-		s.cleanupStaleTUNBeforeCommit(mySeq, false)
+		s.cleanupStaleTUNBeforeCommit(mySeq, proto, false)
 		return context.Canceled
 	}
 
@@ -1056,27 +1245,43 @@ func (s *AppService) connectTUN(
 	}
 	populateSnapshotInstalledRoutes(&snap, vpsIP, prof.BypassIranLAN)
 
-	connectCfg := s.buildSSHConnectConfig(prof, sec)
-	connectCfg.DialHost = vpsIP.String()
+	var dialControl func(network, address string, c syscall.RawConn) error
 	if !caps.RequiresElevation && snap.OrigIfaceName != "" {
-		connectCfg.DialControl = splitroute.BindToInterfaceControl(snap.OrigIfaceName, snap.OrigIfaceIndex, vpsIP.Is6())
+		dialControl = splitroute.BindToInterfaceControl(snap.OrigIfaceName, snap.OrigIfaceIndex, vpsIP.Is6())
 	}
 
-	if err := s.engine.Connect(dialCtx, connectCfg); err != nil {
+	var tunDialer sshclient.TunnelDialer
+	if proto == profile.ProtocolVLESS {
+		connectCfg := s.buildVLESSConnectConfig(prof, sec)
+		connectCfg.DialHost = vpsIP.String()
+		connectCfg.DialControl = dialControl
+		err = s.vlessEngine.Connect(dialCtx, connectCfg)
+		tunDialer = s.vlessEngine
+	} else {
+		connectCfg := s.buildSSHConnectConfig(prof, sec)
+		connectCfg.DialHost = vpsIP.String()
+		connectCfg.DialControl = dialControl
+		err = s.engine.Connect(dialCtx, connectCfg)
+		tunDialer = s.engine
+	}
+
+	if err != nil {
 		s.clearInDial(mySeq)
-		s.cleanupStaleTUNBeforeCommit(mySeq, false)
+		s.cleanupStaleTUNBeforeCommit(mySeq, proto, false)
 		if !s.isConnectSeqCurrent(mySeq) || dialCtx.Err() != nil {
 			return context.Canceled
 		}
-		engSnap := s.engine.Snapshot()
-		s.emitHostKeyPromptIfPresent(prof, engSnap, err)
-		s.logMappedError("SSH connection failed", prof, engSnap, err)
+		engSnap := s.snapshotForProtocol(proto)
+		if proto == profile.ProtocolSSH {
+			s.emitHostKeyPromptIfPresent(prof, engSnap, err)
+		}
+		s.logMappedError(connectFailPrefix(proto), prof, engSnap, err)
 		s.emitter.Emit("tunnel:status", s.buildStatusDTO())
 		return err
 	}
 
 	if !s.isConnectSeqCurrent(mySeq) || dialCtx.Err() != nil {
-		s.cleanupStaleTUNBeforeCommit(mySeq, true)
+		s.cleanupStaleTUNBeforeCommit(mySeq, proto, true)
 		return context.Canceled
 	}
 
@@ -1087,13 +1292,13 @@ func (s *AppService) connectTUN(
 	if beginErr != nil {
 		s.clearInDial(mySeq)
 		if !s.isConnectSeqCurrent(mySeq) || dialCtx.Err() != nil {
-			s.cleanupStaleTUNBeforeCommit(mySeq, true)
+			s.cleanupStaleTUNBeforeCommit(mySeq, proto, true)
 			return context.Canceled
 		}
 		cleanCtx, cleanCancel := boundedCleanupCtx(s.cleanupTimeout())
 		_ = s.tun.Stop(cleanCtx)
 		if s.isConnectSeqCurrent(mySeq) {
-			_ = s.engine.Disconnect(cleanCtx)
+			_ = s.disconnectEngineForProtocol(cleanCtx, proto)
 		}
 		cleanCancel()
 		s.logger.Error("Failed to persist Full TUN recovery state", "profile_id", prof.ID, "err", beginErr)
@@ -1102,25 +1307,29 @@ func (s *AppService) connectTUN(
 	}
 
 	if !s.isConnectSeqCurrent(mySeq) || dialCtx.Err() != nil {
-		s.cleanupStaleTUNAfterBegin(mySeq, nil)
+		s.cleanupStaleTUNAfterBegin(mySeq, proto, nil)
 		return context.Canceled
 	}
 
+	isVLESS := proto == profile.ProtocolVLESS
+	blockUDP443 := isVLESS && prof.VLESS != nil && strings.EqualFold(strings.TrimSpace(prof.VLESS.Flow), "xtls-rprx-vision")
 	tunReq := TUNStartRequest{
 		Snapshot:      snap,
 		BypassIranLAN: prof.BypassIranLAN,
 		EnableIPv6:    true,
+		EnableUDP:     isVLESS && prof.VLESS != nil && prof.VLESS.EnableUDP,
+		BlockUDP443:   blockUDP443,
 	}
-	if err := s.tun.StartTUN(dialCtx, tunReq, s.engine); err != nil {
+	if err := s.tun.StartTUN(dialCtx, tunReq, tunDialer); err != nil {
 		s.clearInDial(mySeq)
 		if !s.isConnectSeqCurrent(mySeq) || dialCtx.Err() != nil {
-			s.cleanupStaleTUNAfterBegin(mySeq, err)
+			s.cleanupStaleTUNAfterBegin(mySeq, proto, err)
 			return context.Canceled
 		}
 		cleanCtx, cleanCancel := boundedCleanupCtx(s.cleanupTimeout())
 		_ = s.rollbackFailedTUNStart(cleanCtx, err)
 		if s.isConnectSeqCurrent(mySeq) {
-			_ = s.engine.Disconnect(cleanCtx)
+			_ = s.disconnectEngineForProtocol(cleanCtx, proto)
 		}
 		cleanCancel()
 		s.logger.Error("Failed to start Full TUN session", "profile_id", prof.ID, "err", err)
@@ -1142,7 +1351,7 @@ func (s *AppService) connectTUN(
 			_ = s.stopAndCompleteTUN(cleanCtx)
 		}
 		if shouldDisconnEngine {
-			_ = s.engine.Disconnect(cleanCtx)
+			_ = s.disconnectEngineForProtocol(cleanCtx, proto)
 		}
 		cleanCancel()
 		return context.Canceled
@@ -1170,6 +1379,7 @@ func (s *AppService) connectTUN(
 	s.logger.Info(
 		fmt.Sprintf("Connected to %s:%d via Full TUN (%s, DNS %s).", prof.Host, prof.Port, ifaceName, tunDNS),
 		"profile_id", prof.ID,
+		"protocol", proto,
 		"iface", ifaceName,
 		"dns", tunDNS,
 	)
@@ -1215,7 +1425,7 @@ func populateSnapshotInstalledRoutes(snap *splitroute.NetworkSnapshot, vpsIP net
 	}
 }
 
-func (s *AppService) cleanupStaleTUNBeforeCommit(mySeq uint64, disconnectEngine bool) {
+func (s *AppService) cleanupStaleTUNBeforeCommit(mySeq uint64, proto profile.Protocol, disconnectEngine bool) {
 	s.mu.Lock()
 	disconnAfter := s.disconnectedSeq > mySeq
 	shouldStopTUN := !s.activeTUN && (s.connectSeq == mySeq || disconnAfter || s.activeMode != string(profile.ModeTUN))
@@ -1227,11 +1437,11 @@ func (s *AppService) cleanupStaleTUNBeforeCommit(mySeq uint64, disconnectEngine 
 		_ = s.tun.Stop(ctx)
 	}
 	if disconnectEngine && disconnAfter {
-		_ = s.engine.Disconnect(ctx)
+		_ = s.disconnectEngineForProtocol(ctx, proto)
 	}
 }
 
-func (s *AppService) cleanupStaleTUNAfterBegin(mySeq uint64, startErr error) {
+func (s *AppService) cleanupStaleTUNAfterBegin(mySeq uint64, proto profile.Protocol, startErr error) {
 	s.mu.Lock()
 	disconnAfter := s.disconnectedSeq > mySeq
 	shouldCleanTUN := !s.activeTUN && (s.connectSeq == mySeq || disconnAfter || s.activeMode != string(profile.ModeTUN))
@@ -1244,22 +1454,22 @@ func (s *AppService) cleanupStaleTUNAfterBegin(mySeq uint64, startErr error) {
 		_ = s.rollbackFailedTUNStart(ctx, startErr)
 	}
 	if shouldDisconnEngine {
-		_ = s.engine.Disconnect(ctx)
+		_ = s.disconnectEngineForProtocol(ctx, proto)
 	}
 }
 
-func (s *AppService) rollbackFailedProxyStart(mySeq uint64, proxyCtrl ProxyController) {
+func (s *AppService) rollbackFailedProxyStart(mySeq uint64, proto profile.Protocol, proxyCtrl ProxyController) {
 	ctx, cancel := boundedCleanupCtx(defaultOpTimeout)
 	defer cancel()
 	if proxyCtrl != nil {
 		_ = proxyCtrl.Stop(ctx)
 	}
 	if s.isConnectSeqCurrent(mySeq) {
-		_ = s.engine.Disconnect(ctx)
+		_ = s.disconnectEngineForProtocol(ctx, proto)
 	}
 }
 
-func (s *AppService) cleanupIfStale(mySeq uint64) {
+func (s *AppService) cleanupIfStale(mySeq uint64, proto profile.Protocol) {
 	s.mu.Lock()
 	disconnAfter := s.disconnectedSeq > mySeq
 	noNewProxy := s.activeProxy == nil
@@ -1270,7 +1480,7 @@ func (s *AppService) cleanupIfStale(mySeq uint64) {
 		_ = s.restorer.RestoreProxySession(ctx)
 	}
 	if disconnAfter {
-		_ = s.engine.Disconnect(ctx)
+		_ = s.disconnectEngineForProtocol(ctx, proto)
 	}
 }
 
@@ -1305,6 +1515,7 @@ func (s *AppService) disconnect(ctx context.Context) error {
 	s.activeProxy = nil
 	wasTUN := s.activeTUN
 	s.activeTUN = false
+	activeProto := s.activeProtocol
 	s.activeMode = ""
 	s.socksPort = 0
 	s.httpPort = 0
@@ -1341,9 +1552,28 @@ func (s *AppService) disconnect(ctx context.Context) error {
 			s.logger.Warn("Error marking Full TUN recovery state clean", "err", err)
 		}
 	}
-	if err := s.engine.Disconnect(ctx); err != nil {
-		errs = append(errs, err)
-		s.logger.Warn("Error disconnecting SSH engine", "err", err)
+	if activeProto == profile.ProtocolVLESS {
+		if err := s.vlessEngine.Disconnect(ctx); err != nil {
+			errs = append(errs, err)
+			s.logger.Warn("Error disconnecting VLESS engine", "err", err)
+		}
+		if st := s.engine.Snapshot().State; st != "" && st != sshclient.StateDisconnected {
+			if err := s.engine.Disconnect(ctx); err != nil {
+				errs = append(errs, err)
+				s.logger.Warn("Error disconnecting SSH engine", "err", err)
+			}
+		}
+	} else {
+		if err := s.engine.Disconnect(ctx); err != nil {
+			errs = append(errs, err)
+			s.logger.Warn("Error disconnecting SSH engine", "err", err)
+		}
+		if st := s.vlessEngine.Snapshot().State; st != "" && st != vless.StateDisconnected {
+			if err := s.vlessEngine.Disconnect(ctx); err != nil {
+				errs = append(errs, err)
+				s.logger.Warn("Error disconnecting VLESS engine", "err", err)
+			}
+		}
 	}
 
 	s.emitter.Emit("tunnel:status", s.buildStatusDTO())
@@ -1457,7 +1687,7 @@ func (s *AppService) SetBypassIranLAN(profileID string, bypass bool) (ProfileVie
 	return toProfileView(saved, sec), nil
 }
 
-// ExportShareLink encodes profileID and its isolated secrets into an sshtun://v1/ share link.
+// ExportShareLink encodes profileID and its isolated secrets into an sshtun://v1/ or vless:// share link.
 func (s *AppService) ExportShareLink(profileID string, passphrase string, unsafePlain bool) (string, error) {
 	if s.secrets.IsLocked() {
 		return "", profile.ErrVaultLocked
@@ -1470,6 +1700,24 @@ func (s *AppService) ExportShareLink(profileID string, passphrase string, unsafe
 	sec, err := s.secrets.Get(ctx, profileID)
 	if err != nil {
 		return "", err
+	}
+
+	if p.EffectiveProtocol() == profile.ProtocolVLESS {
+		if !unsafePlain {
+			return "", fmt.Errorf("%w: VLESS profiles export as standard vless:// links via Unencrypted Quick-Share", profile.ErrInvalidProfile)
+		}
+		if p.VLESS == nil {
+			return "", fmt.Errorf("%w: vless config is missing", profile.ErrInvalidProfile)
+		}
+		if strings.TrimSpace(sec.VLESSUUID) == "" {
+			return "", fmt.Errorf("%w: vless_uuid is missing", profile.ErrInvalidProfile)
+		}
+		link, err := vless.FormatURI(p.Name, p.Host, p.Port, sec.VLESSUUID, *p.VLESS)
+		if err != nil {
+			return "", err
+		}
+		s.logger.Info("Exported share link", "profile_id", p.ID, "protocol", profile.ProtocolVLESS, "mode", crypto.ModePlain)
+		return link, nil
 	}
 
 	secretVal := sec.Password
@@ -1507,13 +1755,29 @@ func (s *AppService) ExportShareLink(profileID string, passphrase string, unsafe
 		return "", err
 	}
 
-	s.logger.Info("Exported share link", "profile_id", p.ID, "mode", mode)
+	s.logger.Info("Exported share link", "profile_id", p.ID, "protocol", profile.ProtocolSSH, "mode", mode)
 	return link, nil
 }
 
-// InspectShareLink inspects an sshtun://v1/ envelope without decrypting its payload.
+// InspectShareLink inspects an sshtun://v1/ envelope or vless:// link without decrypting or saving.
 func (s *AppService) InspectShareLink(link string) (ShareInspectDTO, error) {
-	meta, err := crypto.InspectShareLink(strings.TrimSpace(link))
+	trimmed := strings.TrimSpace(link)
+	if strings.HasPrefix(strings.ToLower(trimmed), "vless://") {
+		parsed, err := vless.ParseURI(trimmed)
+		if err != nil {
+			return ShareInspectDTO{}, err
+		}
+		return ShareInspectDTO{
+			Version:  1,
+			Mode:     crypto.ModePlain,
+			Protocol: string(profile.ProtocolVLESS),
+			Name:     parsed.Name,
+			Host:     parsed.Host,
+			Port:     parsed.Port,
+		}, nil
+	}
+
+	meta, err := crypto.InspectShareLink(trimmed)
 	if err != nil {
 		return ShareInspectDTO{}, err
 	}
@@ -1521,17 +1785,55 @@ func (s *AppService) InspectShareLink(link string) (ShareInspectDTO, error) {
 		Version:    meta.Version,
 		Mode:       meta.Mode,
 		HasHostKey: meta.HasHostKey,
+		Protocol:   string(profile.ProtocolSSH),
 	}, nil
 }
 
-// ImportShareLink decodes/decrypts an sshtun://v1/ share link and stores the profile and secrets.
+// ImportShareLink decodes/decrypts an sshtun://v1/ or vless:// share link and stores the profile and secrets.
 func (s *AppService) ImportShareLink(link string, passphrase string, allowPlain bool) (ProfileView, error) {
 	if s.secrets.IsLocked() {
 		return ProfileView{}, profile.ErrVaultLocked
 	}
 	ctx := s.currentLifecycleCtx()
+	trimmed := strings.TrimSpace(link)
 
-	payload, mode, err := crypto.DecodeShareLink(strings.TrimSpace(link), crypto.DecodeOptions{
+	if strings.HasPrefix(strings.ToLower(trimmed), "vless://") {
+		if !allowPlain {
+			return ProfileView{}, fmt.Errorf("%w: explicit confirmation required to import plaintext vless:// link", crypto.ErrInvalidShareLink)
+		}
+		parsed, err := vless.ParseURI(trimmed)
+		if err != nil {
+			return ProfileView{}, err
+		}
+		vlessCfg := parsed.Config
+		toSave := profile.Profile{
+			Name:          parsed.Name,
+			Host:          parsed.Host,
+			Port:          parsed.Port,
+			Protocol:      profile.ProtocolVLESS,
+			VLESS:         vlessCfg.Clone(),
+			BypassIranLAN: true,
+			PreferredMode: profile.ModeProxy,
+		}
+		sec := profile.ProfileSecrets{VLESSUUID: parsed.UUID}
+
+		saved, err := s.profiles.Save(ctx, toSave)
+		if err != nil {
+			return ProfileView{}, err
+		}
+		if err := s.secrets.Put(ctx, saved.ID, sec); err != nil {
+			_ = s.profiles.Delete(ctx, saved.ID)
+			return ProfileView{}, err
+		}
+
+		if err := s.refreshScrubberSecrets(ctx); err != nil {
+			s.logger.Warn("Failed to refresh scrubber after importing profile", "profile_id", saved.ID, "err", err)
+		}
+		s.logger.Info("Imported shared profile", "profile_id", saved.ID, "protocol", profile.ProtocolVLESS, "mode", crypto.ModePlain)
+		return toProfileView(saved, sec), nil
+	}
+
+	payload, mode, err := crypto.DecodeShareLink(trimmed, crypto.DecodeOptions{
 		Passphrase:       passphrase,
 		AllowPlainImport: allowPlain,
 	})
@@ -1562,6 +1864,7 @@ func (s *AppService) ImportShareLink(link string, passphrase string, allowPlain 
 		Name:          name,
 		Host:          strings.TrimSpace(payload.Host),
 		Port:          payload.Port,
+		Protocol:      profile.ProtocolSSH,
 		Username:      strings.TrimSpace(payload.User),
 		AuthType:      authType,
 		BypassIranLAN: true,
@@ -1586,7 +1889,7 @@ func (s *AppService) ImportShareLink(link string, passphrase string, allowPlain 
 	if err := s.refreshScrubberSecrets(ctx); err != nil {
 		s.logger.Warn("Failed to refresh scrubber after importing profile", "profile_id", saved.ID, "err", err)
 	}
-	s.logger.Info("Imported shared profile", "profile_id", saved.ID, "mode", mode, "has_host_key", saved.PinnedHostKey != nil)
+	s.logger.Info("Imported shared profile", "profile_id", saved.ID, "protocol", profile.ProtocolSSH, "mode", mode, "has_host_key", saved.PinnedHostKey != nil)
 	return toProfileView(saved, sec), nil
 }
 
@@ -1644,15 +1947,122 @@ func (s *AppService) GetEnvSnippet() string {
 	return s.sysProxy.EnvSnippet(socksPort, httpPort)
 }
 
-func (s *AppService) handleEngineSnapshot(snap sshclient.EngineSnapshot) {
+type normalizedEngineSnapshot struct {
+	Protocol        profile.Protocol
+	State           string
+	ProfileID       string
+	Host            string
+	Port            int
+	Attempt         int
+	RTTMs           int64
+	RxBytes         uint64
+	TxBytes         uint64
+	ConnectedAt     time.Time
+	LastError       *MappedErrorDTO
+	RawError        error
+	HostKeyPrompt   *sshclient.ErrHostKeyUntrusted
+	HostKeyMismatch *sshclient.ErrHostKeyMismatch
+}
+
+func normalizeSSHSnapshot(snap sshclient.EngineSnapshot) normalizedEngineSnapshot {
+	var (
+		lastErr *MappedErrorDTO
+		rawErr  error
+	)
+	if snap.LastError != nil {
+		lastErr = &MappedErrorDTO{
+			Code:       snap.LastError.Code,
+			Message:    snap.LastError.Message,
+			ActionHint: snap.LastError.ActionHint,
+			Retryable:  snap.LastError.Retryable,
+		}
+		rawErr = snap.LastError
+	}
+	return normalizedEngineSnapshot{
+		Protocol:        profile.ProtocolSSH,
+		State:           string(snap.State),
+		ProfileID:       snap.ProfileID,
+		Host:            snap.Host,
+		Port:            snap.Port,
+		Attempt:         snap.Attempt,
+		RTTMs:           snap.RTTMs,
+		RxBytes:         snap.RxBytes,
+		TxBytes:         snap.TxBytes,
+		ConnectedAt:     snap.ConnectedAt,
+		LastError:       lastErr,
+		RawError:        rawErr,
+		HostKeyPrompt:   snap.HostKeyPrompt,
+		HostKeyMismatch: snap.HostKeyMismatch,
+	}
+}
+
+func normalizeVLESSSnapshot(snap vless.Snapshot) normalizedEngineSnapshot {
+	var (
+		lastErr *MappedErrorDTO
+		rawErr  error
+	)
+	if snap.LastError != nil {
+		lastErr = &MappedErrorDTO{
+			Code:       snap.LastError.Code,
+			Message:    snap.LastError.Message,
+			ActionHint: snap.LastError.ActionHint,
+			Retryable:  snap.LastError.Retryable,
+		}
+		rawErr = snap.LastError
+	}
+	return normalizedEngineSnapshot{
+		Protocol:    profile.ProtocolVLESS,
+		State:       string(snap.State),
+		ProfileID:   snap.ProfileID,
+		Host:        snap.Host,
+		Port:        snap.Port,
+		Attempt:     snap.Attempt,
+		RTTMs:       snap.RTTMs,
+		RxBytes:     snap.RxBytes,
+		TxBytes:     snap.TxBytes,
+		ConnectedAt: snap.ConnectedAt,
+		LastError:   lastErr,
+		RawError:    rawErr,
+	}
+}
+
+func (s *AppService) activeSnapshot() normalizedEngineSnapshot {
 	s.mu.Lock()
+	activeProto := s.activeProtocol
+	s.mu.Unlock()
+	return s.snapshotForProtocol(activeProto)
+}
+
+func (s *AppService) handleEngineSnapshot(snap sshclient.EngineSnapshot) {
+	s.handleNormalizedSnapshot(normalizeSSHSnapshot(snap))
+}
+
+func (s *AppService) handleVLESSSnapshot(snap vless.Snapshot) {
+	s.handleNormalizedSnapshot(normalizeVLESSSnapshot(snap))
+}
+
+func (s *AppService) handleNormalizedSnapshot(snap normalizedEngineSnapshot) {
+	s.mu.Lock()
+	activeProto := s.activeProtocol
+	if snap.Protocol == profile.ProtocolSSH {
+		if activeProto == profile.ProtocolVLESS || (activeProto != "" && activeProto != profile.ProtocolSSH) {
+			s.mu.Unlock()
+			return
+		}
+	} else if snap.Protocol == profile.ProtocolVLESS {
+		if activeProto != profile.ProtocolVLESS {
+			s.mu.Unlock()
+			return
+		}
+	}
+
 	inDial := s.inDialSeq != 0
 	var (
 		proxyCtrl ProxyController
 		wasTUN    bool
 	)
 	profileID := s.activeProfileID
-	if snap.State == sshclient.StateError && !inDial {
+	if snap.State == string(sshclient.StateError) && !inDial {
 		proxyCtrl = s.activeProxy
 		s.activeProxy = nil
 		wasTUN = s.activeTUN
@@ -1674,18 +2084,24 @@ func (s *AppService) handleEngineSnapshot(snap sshclient.EngineSnapshot) {
 		cleanCancel()
 	}
 
-	if snap.State == sshclient.StateError && !inDial {
-		prof := profile.Profile{ID: profileID, Host: snap.Host, Port: snap.Port}
+	if snap.State == string(sshclient.StateError) && !inDial {
+		prof := profile.Profile{ID: profileID, Host: snap.Host, Port: snap.Port, Protocol: snap.Protocol}
 		if prof.ID == "" {
 			prof.ID = snap.ProfileID
 		}
-		s.emitHostKeyPromptIfPresent(prof, snap, snap.LastError)
+		if snap.Protocol == profile.ProtocolSSH {
+			s.emitHostKeyPromptIfPresent(prof, snap, snap.RawError)
+		}
 		if snap.LastError != nil {
-			s.logMappedError("SSH tunnel entered error state", prof, snap, snap.LastError)
+			prefix := "SSH tunnel entered error state"
+			if snap.Protocol == profile.ProtocolVLESS {
+				prefix = "VLESS tunnel entered error state"
+			}
+			s.logMappedError(prefix, prof, snap, snap.RawError)
 		}
 	}
 
-	if inDial && snap.State == sshclient.StateConnected {
+	if inDial && snap.State == string(sshclient.StateConnected) {
 		// Connect() emits the authoritative connected status once proxy/TUN + OS config are up.
 		return
 	}
@@ -1706,13 +2122,14 @@ func (s *AppService) statsLoop(stop <-chan struct{}, done chan<- struct{}) {
 			s.mu.Lock()
 			ready := (s.activeProxy != nil || s.activeTUN) && s.inDialSeq == 0
 			seq := s.connectSeq
+			activeProto := s.activeProtocol
 			s.mu.Unlock()
 			if !ready {
 				continue
 			}
 
-			snap := s.engine.Snapshot()
-			if snap.State != sshclient.StateConnected {
+			snap := s.snapshotForProtocol(activeProto)
+			if snap.State != string(sshclient.StateConnected) {
 				continue
 			}
 			dto := s.buildStatusDTOFromSnap(snap, true)
@@ -1729,10 +2146,10 @@ func (s *AppService) statsLoop(stop <-chan struct{}, done chan<- struct{}) {
 }
 
 func (s *AppService) buildStatusDTO() TunnelStatusDTO {
-	return s.buildStatusDTOFromSnap(s.engine.Snapshot(), false)
+	return s.buildStatusDTOFromSnap(s.activeSnapshot(), false)
 }
 
-func (s *AppService) buildStatusDTOFromSnap(snap sshclient.EngineSnapshot, updateRates bool) TunnelStatusDTO {
+func (s *AppService) buildStatusDTOFromSnap(snap normalizedEngineSnapshot, updateRates bool) TunnelStatusDTO {
 	s.mu.Lock()
 	proxyCtrl := s.activeProxy
 	activeTUN := s.activeTUN
@@ -1767,7 +2184,7 @@ func (s *AppService) buildStatusDTOFromSnap(snap sshclient.EngineSnapshot, updat
 	}
 
 	var rxRate, txRate uint64
-	if updateRates && snap.State == sshclient.StateConnected {
+	if updateRates && snap.State == string(sshclient.StateConnected) {
 		now := time.Now()
 		s.mu.Lock()
 		if !s.lastStatsTime.IsZero() {
@@ -1798,7 +2215,7 @@ func (s *AppService) buildStatusDTOFromSnap(snap sshclient.EngineSnapshot, updat
 	}
 
 	var connectedAtUnix int64
-	if snap.State == sshclient.StateConnected && !snap.ConnectedAt.IsZero() {
+	if snap.State == string(sshclient.StateConnected) && !snap.ConnectedAt.IsZero() {
 		connectedAtUnix = snap.ConnectedAt.Unix()
 	}
 
@@ -1813,7 +2230,7 @@ func (s *AppService) buildStatusDTOFromSnap(snap sshclient.EngineSnapshot, updat
 	}
 
 	return TunnelStatusDTO{
-		State:           string(snap.State),
+		State:           snap.State,
 		ProfileID:       profileID,
 		Mode:            mode,
 		Attempt:         snap.Attempt,
@@ -1830,7 +2247,7 @@ func (s *AppService) buildStatusDTOFromSnap(snap sshclient.EngineSnapshot, updat
 	}
 }
 
-func (s *AppService) emitHostKeyPromptIfPresent(prof profile.Profile, snap sshclient.EngineSnapshot, err error) {
+func (s *AppService) emitHostKeyPromptIfPresent(prof profile.Profile, snap normalizedEngineSnapshot, err error) {
 	if mismatch := extractHostKeyMismatch(snap, err); mismatch != nil {
 		host := mismatch.Host
 		if host == "" {
@@ -1873,7 +2290,7 @@ func (s *AppService) emitHostKeyPromptIfPresent(prof profile.Profile, snap sshcl
 	}
 }
 
-func extractHostKeyMismatch(snap sshclient.EngineSnapshot, err error) *sshclient.ErrHostKeyMismatch {
+func extractHostKeyMismatch(snap normalizedEngineSnapshot, err error) *sshclient.ErrHostKeyMismatch {
 	if snap.HostKeyMismatch != nil {
 		return snap.HostKeyMismatch
 	}
@@ -1884,7 +2301,7 @@ func extractHostKeyMismatch(snap sshclient.EngineSnapshot, err error) *sshclient
 	return nil
 }
 
-func extractHostKeyUntrusted(snap sshclient.EngineSnapshot, err error) *sshclient.ErrHostKeyUntrusted {
+func extractHostKeyUntrusted(snap normalizedEngineSnapshot, err error) *sshclient.ErrHostKeyUntrusted {
 	if snap.HostKeyPrompt != nil {
 		return snap.HostKeyPrompt
 	}
@@ -1895,14 +2312,44 @@ func extractHostKeyUntrusted(snap sshclient.EngineSnapshot, err error) *sshclien
 	return nil
 }
 
-func (s *AppService) logMappedError(prefix string, prof profile.Profile, snap sshclient.EngineSnapshot, err error) {
+func (s *AppService) logMappedError(prefix string, prof profile.Profile, snap normalizedEngineSnapshot, err error) {
 	mapped := snap.LastError
-	if mapped == nil {
-		var fromErr *sshclient.MappedError
-		if errors.As(err, &fromErr) {
-			mapped = fromErr
-		} else if err != nil {
-			mapped = sshclient.ClassifyError(err, prof.Port, sshclient.PhaseDial)
+	if mapped == nil && err != nil {
+		var sshErr *sshclient.MappedError
+		var vlessErr *vless.MappedError
+		switch {
+		case errors.As(err, &sshErr):
+			mapped = &MappedErrorDTO{
+				Code:       sshErr.Code,
+				Message:    sshErr.Message,
+				ActionHint: sshErr.ActionHint,
+				Retryable:  sshErr.Retryable,
+			}
+		case errors.As(err, &vlessErr):
+			mapped = &MappedErrorDTO{
+				Code:       vlessErr.Code,
+				Message:    vlessErr.Message,
+				ActionHint: vlessErr.ActionHint,
+				Retryable:  vlessErr.Retryable,
+			}
+		case snap.Protocol == profile.ProtocolVLESS || prof.EffectiveProtocol() == profile.ProtocolVLESS:
+			if m := vless.MapError(err); m != nil {
+				mapped = &MappedErrorDTO{
+					Code:       m.Code,
+					Message:    m.Message,
+					ActionHint: m.ActionHint,
+					Retryable:  m.Retryable,
+				}
+			}
+		default:
+			if m := sshclient.ClassifyError(err, prof.Port, sshclient.PhaseDial); m != nil {
+				mapped = &MappedErrorDTO{
+					Code:       m.Code,
+					Message:    m.Message,
+					ActionHint: m.ActionHint,
+					Retryable:  m.Retryable,
+				}
+			}
 		}
 	}
 	if mapped != nil {
@@ -1943,7 +2390,7 @@ func (s *AppService) refreshScrubberSecrets(ctx context.Context, extra ...string
 				}
 				return getErr
 			}
-			collected = append(collected, sec.Password, sec.PrivateKey, sec.KeyPassphrase)
+			collected = append(collected, sec.Password, sec.PrivateKey, sec.KeyPassphrase, sec.VLESSUUID)
 		}
 	}
 
@@ -2034,18 +2481,27 @@ func toProfileView(p profile.Profile, sec profile.ProfileSecrets) ProfileView {
 	if prefMode == "" {
 		prefMode = string(profile.ModeProxy)
 	}
+	proto := p.EffectiveProtocol()
+	hasSecret := sec.Password != "" || sec.PrivateKey != ""
+	hasKeyPassphrase := sec.KeyPassphrase != ""
+	if proto == profile.ProtocolVLESS {
+		hasSecret = sec.VLESSUUID != ""
+		hasKeyPassphrase = false
+	}
 	return ProfileView{
 		ID:               p.ID,
 		Name:             p.Name,
 		Host:             p.Host,
 		Port:             p.Port,
+		Protocol:         string(proto),
 		Username:         p.Username,
 		AuthType:         string(p.AuthType),
 		PinnedHostKey:    pin,
+		VLESS:            p.VLESS.Clone(),
 		BypassIranLAN:    p.BypassIranLAN,
 		PreferredMode:    prefMode,
-		HasSecret:        sec.Password != "" || sec.PrivateKey != "",
-		HasKeyPassphrase: sec.KeyPassphrase != "",
+		HasSecret:        hasSecret,
+		HasKeyPassphrase: hasKeyPassphrase,
 		CreatedAt:        createdAt,
 		UpdatedAt:        updatedAt,
 	}

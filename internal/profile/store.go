@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -245,6 +246,9 @@ func writeProfilesAtomically(filePath string, profiles []Profile) error {
 func validateAndNormalizeProfile(p Profile) (Profile, error) {
 	p = p.Clone()
 
+	if strings.TrimSpace(string(p.Protocol)) == "" {
+		p.Protocol = ProtocolSSH
+	}
 	if p.ID != "" && strings.TrimSpace(p.ID) == "" {
 		return Profile{}, fmt.Errorf("%w: id must not be whitespace", ErrInvalidProfile)
 	}
@@ -257,24 +261,179 @@ func validateAndNormalizeProfile(p Profile) (Profile, error) {
 	if p.Port < 1 || p.Port > maxTCPPort {
 		return Profile{}, fmt.Errorf("%w: port %d outside [1,%d]", ErrInvalidProfile, p.Port, maxTCPPort)
 	}
-	if strings.TrimSpace(p.Username) == "" {
-		return Profile{}, fmt.Errorf("%w: username must not be empty", ErrInvalidProfile)
-	}
-	if p.AuthType != AuthPassword && p.AuthType != AuthKey {
-		return Profile{}, fmt.Errorf("%w: unsupported auth_type %q", ErrInvalidProfile, p.AuthType)
-	}
 	if p.PreferredMode == "" {
 		p.PreferredMode = ModeProxy
 	} else if p.PreferredMode != ModeProxy && p.PreferredMode != ModeTUN {
 		return Profile{}, fmt.Errorf("%w: unsupported preferred_mode %q", ErrInvalidProfile, p.PreferredMode)
 	}
-	if p.PinnedHostKey != nil {
-		if strings.TrimSpace(p.PinnedHostKey.Algorithm) == "" || strings.TrimSpace(p.PinnedHostKey.SHA256) == "" {
-			return Profile{}, fmt.Errorf("%w: pinned_host_key algorithm and sha256 must be non-empty", ErrInvalidProfile)
+
+	switch p.Protocol {
+	case ProtocolSSH:
+		if p.VLESS != nil {
+			return Profile{}, fmt.Errorf("%w: ssh profile must not include vless config", ErrInvalidProfile)
 		}
+		if strings.TrimSpace(p.Username) == "" {
+			return Profile{}, fmt.Errorf("%w: username must not be empty", ErrInvalidProfile)
+		}
+		if p.AuthType != AuthPassword && p.AuthType != AuthKey {
+			return Profile{}, fmt.Errorf("%w: unsupported auth_type %q", ErrInvalidProfile, p.AuthType)
+		}
+		if p.PinnedHostKey != nil {
+			if strings.TrimSpace(p.PinnedHostKey.Algorithm) == "" || strings.TrimSpace(p.PinnedHostKey.SHA256) == "" {
+				return Profile{}, fmt.Errorf("%w: pinned_host_key algorithm and sha256 must be non-empty", ErrInvalidProfile)
+			}
+		}
+	case ProtocolVLESS:
+		p.Username = ""
+		p.AuthType = ""
+		if p.PinnedHostKey != nil {
+			return Profile{}, fmt.Errorf("%w: vless profile must not include pinned_host_key", ErrInvalidProfile)
+		}
+		if p.VLESS == nil {
+			return Profile{}, fmt.Errorf("%w: vless profile requires vless config", ErrInvalidProfile)
+		}
+		cleanVLESS, err := validateAndNormalizeVLESSConfig(p.VLESS)
+		if err != nil {
+			return Profile{}, err
+		}
+		p.VLESS = cleanVLESS
+	default:
+		return Profile{}, fmt.Errorf("%w: unsupported protocol %q", ErrInvalidProfile, p.Protocol)
 	}
 
 	return p, nil
+}
+
+const (
+	realityPublicKeyLen = 32
+	maxRealityShortID   = 16
+)
+
+func validateAndNormalizeVLESSConfig(in *VLESSConfig) (*VLESSConfig, error) {
+	v := in.Clone()
+
+	v.Flow = strings.ToLower(strings.TrimSpace(v.Flow))
+	v.Encryption = strings.ToLower(strings.TrimSpace(v.Encryption))
+	v.Network = strings.ToLower(strings.TrimSpace(v.Network))
+	v.Security = strings.ToLower(strings.TrimSpace(v.Security))
+	v.SNI = strings.TrimSpace(v.SNI)
+	v.Fingerprint = strings.ToLower(strings.TrimSpace(v.Fingerprint))
+	v.PublicKey = strings.TrimSpace(v.PublicKey)
+	v.ShortID = strings.TrimSpace(v.ShortID)
+	v.SpiderX = strings.TrimSpace(v.SpiderX)
+	v.Host = strings.TrimSpace(v.Host)
+	v.Path = strings.TrimSpace(v.Path)
+	v.ServiceName = strings.TrimSpace(v.ServiceName)
+	v.Mode = strings.TrimSpace(v.Mode)
+	v.ALPN = normalizeALPN(v.ALPN)
+
+	if v.Network == "" || v.Network == "raw" {
+		v.Network = "tcp"
+	}
+	switch v.Network {
+	case "tcp", "ws", "grpc", "httpupgrade", "xhttp":
+	default:
+		return nil, fmt.Errorf("%w: unsupported vless network %q", ErrInvalidProfile, v.Network)
+	}
+
+	if v.Security == "" {
+		v.Security = "none"
+	}
+	switch v.Security {
+	case "reality", "tls", "none":
+	default:
+		return nil, fmt.Errorf("%w: unsupported vless security %q", ErrInvalidProfile, v.Security)
+	}
+
+	if v.Security == "reality" {
+		switch v.Network {
+		case "tcp", "grpc", "xhttp":
+		default:
+			return nil, fmt.Errorf("%w: vless reality does not support network %q", ErrInvalidProfile, v.Network)
+		}
+	}
+
+	if v.Encryption == "" {
+		v.Encryption = "none"
+	}
+	if v.Encryption != "none" {
+		return nil, fmt.Errorf("%w: unsupported vless encryption %q", ErrInvalidProfile, v.Encryption)
+	}
+
+	switch v.Flow {
+	case "":
+	case "xtls-rprx-vision":
+		if (v.Security != "reality" && v.Security != "tls") || v.Network != "tcp" {
+			return nil, fmt.Errorf("%w: flow %q requires tcp network with tls or reality security", ErrInvalidProfile, v.Flow)
+		}
+	default:
+		return nil, fmt.Errorf("%w: unsupported vless flow %q", ErrInvalidProfile, v.Flow)
+	}
+
+	if v.Security == "reality" {
+		if v.SNI == "" {
+			return nil, fmt.Errorf("%w: vless reality requires sni", ErrInvalidProfile)
+		}
+		pbk, err := normalizeRealityPublicKey(v.PublicKey)
+		if err != nil {
+			return nil, err
+		}
+		v.PublicKey = pbk
+
+		v.ShortID = strings.ToLower(v.ShortID)
+		if v.ShortID != "" {
+			if len(v.ShortID) > maxRealityShortID || len(v.ShortID)%2 != 0 {
+				return nil, fmt.Errorf("%w: invalid reality short_id length", ErrInvalidProfile)
+			}
+			if _, err := hex.DecodeString(v.ShortID); err != nil {
+				return nil, fmt.Errorf("%w: invalid reality short_id hex: %v", ErrInvalidProfile, err)
+			}
+		}
+
+		if v.SpiderX != "" && !strings.HasPrefix(v.SpiderX, "/") {
+			return nil, fmt.Errorf("%w: reality spider_x must start with '/'", ErrInvalidProfile)
+		}
+	}
+
+	return v, nil
+}
+
+func normalizeALPN(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, entry := range in {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeRealityPublicKey(raw string) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("%w: vless reality requires public_key", ErrInvalidProfile)
+	}
+	encodings := []*base64.Encoding{
+		base64.RawURLEncoding.Strict(),
+		base64.URLEncoding.Strict(),
+		base64.RawStdEncoding.Strict(),
+		base64.StdEncoding.Strict(),
+	}
+	for _, enc := range encodings {
+		decoded, err := enc.DecodeString(raw)
+		if err == nil {
+			if len(decoded) != realityPublicKeyLen {
+				return "", fmt.Errorf("%w: reality public_key decoded to %d bytes, want %d", ErrInvalidProfile, len(decoded), realityPublicKeyLen)
+			}
+			return base64.RawURLEncoding.EncodeToString(decoded), nil
+		}
+	}
+	return "", fmt.Errorf("%w: invalid reality public_key base64", ErrInvalidProfile)
 }
 
 func cloneProfiles(in []Profile) []Profile {

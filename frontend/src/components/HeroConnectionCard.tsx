@@ -27,6 +27,9 @@ const PROFILE_FIXABLE_ERROR_CODES = new Set([
   "ERR_CONN_REFUSED",
   "ERR_AUTH_FAILED",
   "ERR_KEY_INVALID",
+  "ERR_VLESS_CONFIG",
+  "ERR_REALITY_HANDSHAKE",
+  "ERR_VLESS_AUTH",
 ]);
 
 export function HeroConnectionCard({
@@ -233,7 +236,11 @@ export function HeroConnectionCard({
             {isConnected && status.rtt_ms > 0 ? `${status.rtt_ms} ms` : "--"}
           </span>
           <span className="telemetry-cell__sub">
-            {isConnected ? "SSH keepalive" : "Idle"}
+            {isConnected
+              ? activeProfile?.protocol === "vless"
+                ? "VLESS probe"
+                : "SSH keepalive"
+              : "Idle"}
           </span>
         </div>
 

@@ -73,8 +73,9 @@ func TestSecretScrubber_ShareLinksAndPEMBlocks(t *testing.T) {
 	rsaKey := "-----BEGIN RSA PRIVATE KEY-----\r\nMIIEowIBAAKCAQEAtest\r\n-----END RSA PRIVATE KEY-----"
 
 	input := fmt.Sprintf(
-		"share=%q link2=sshtun://v1/SecretToken123 key1=%s key2=%s pass=key-pass-999",
+		"share=%q link2=sshtun://v1/SecretToken123 vless1=%s vless2=VLESS://99999999-aaaa-4bbb-8ccc-dddddddddddd@edge.example.com:443?security=reality#Node key1=%s key2=%s pass=key-pass-999",
 		"sshtun://v1/AnotherSecretTail",
+		"vless://11111111-2222-3333-4444-555555555555@vless.example.com:443?encryption=none&security=tls#Test",
 		pemKey,
 		rsaKey,
 	)
@@ -84,6 +85,12 @@ func TestSecretScrubber_ShareLinksAndPEMBlocks(t *testing.T) {
 		"SecretToken123",
 		"AnotherSecretTail",
 		"sshtun://",
+		"11111111-2222-3333-4444-555555555555",
+		"99999999-aaaa-4bbb-8ccc-dddddddddddd",
+		"vless.example.com",
+		"edge.example.com",
+		"vless://",
+		"VLESS://",
 		"b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=",
 		"MIIEowIBAAKCAQEAtest",
 		"BEGIN OPENSSH PRIVATE KEY",
@@ -170,6 +177,7 @@ func TestRedactingHandler_ScrubsMessagesGroupsAttrsErrorsAndKeys(t *testing.T) {
 	rawKeyPass := "KeyPass!9876"
 	rawPEM := "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\nSensitiveKeyMaterialLine\n-----END OPENSSH PRIVATE KEY-----"
 	rawShareLink := "sshtun://v1/SecretToken123"
+	rawVLESSLink := "vless://aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb@vless.secret.host:443?security=reality#SecretNode"
 
 	scrubber := NewSecretScrubber()
 	// Deliberately include empty string "" to prove empty-string guard works.
@@ -213,6 +221,9 @@ func TestRedactingHandler_ScrubsMessagesGroupsAttrsErrorsAndKeys(t *testing.T) {
 		slog.String("passphrase", "unregistered-pp-val"),
 		slog.String("key_passphrase", "unregistered-kpp-val"),
 		slog.String("share_link", "unregistered-share-val"),
+		slog.String("vless_uuid", "unregistered-vless-uuid-val"),
+		slog.String("vlessUUID", "unregistered-vless-uuid-camel"),
+		slog.String("vless_uri", rawVLESSLink),
 		slog.Group("outer",
 			slog.String("note", "ok"),
 			slog.Group("inner",
@@ -272,6 +283,11 @@ func TestRedactingHandler_ScrubsMessagesGroupsAttrsErrorsAndKeys(t *testing.T) {
 		"unregistered-pp-val",
 		"unregistered-kpp-val",
 		"unregistered-share-val",
+		"unregistered-vless-uuid-val",
+		"unregistered-vless-uuid-camel",
+		rawVLESSLink,
+		"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb",
+		"vless.secret.host",
 		"unregistered-inside-password-group",
 	}
 

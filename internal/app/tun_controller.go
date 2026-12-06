@@ -44,6 +44,8 @@ type TUNStartRequest struct {
 	Snapshot      splitroute.NetworkSnapshot `json:"snapshot"`
 	BypassIranLAN bool                       `json:"bypass_iran_lan"`
 	EnableIPv6    bool                       `json:"enable_ipv6"`
+	EnableUDP     bool                       `json:"enable_udp,omitempty"`
+	BlockUDP443   bool                       `json:"block_udp_443,omitempty"`
 }
 
 // TUNSessionController abstracts local (in-process) and elevated-helper Full TUN lifecycle control.
@@ -222,6 +224,8 @@ func (c *DirectTUNController) StartTUN(ctx context.Context, req TUNStartRequest,
 		IPv6CIDR:      splitroute.TUNIPv6CIDR,
 		EnableIPv6:    req.EnableIPv6,
 		BlockIPv6Data: req.EnableIPv6,
+		EnableUDP:     req.EnableUDP,
+		BlockUDP443:   req.BlockUDP443,
 		TunnelDialer:  dialer,
 		DNSUDPAddr:    dnsSrv.UDPAddr(),
 		DNSTCPAddr:    dnsSrv.TCPAddr(),

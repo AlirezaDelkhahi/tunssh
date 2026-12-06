@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os/signal"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ const (
 	rpcMethodCheckActive     = "check_active"
 
 	maxIPCFrameBytes     = 4 * 1024 * 1024
+	maxUDPFrameBytes     = 65535
 	rpcDialTimeout       = 30 * time.Second
 	rpcStatsTimeout      = 2 * time.Second
 	rpcStopTimeout       = 15 * time.Second
@@ -136,15 +138,19 @@ func writeFrame(w io.Writer, v any) error {
 	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
 	copy(frame[4:], payload)
 
-	for len(frame) > 0 {
-		n, err := w.Write(frame)
+	return writeAll(w, frame)
+}
+
+func writeAll(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
 		if err != nil {
 			return err
 		}
 		if n == 0 {
 			return io.ErrShortWrite
 		}
-		frame = frame[n:]
+		data = data[n:]
 	}
 	return nil
 }
@@ -229,11 +235,169 @@ func (c *yamuxStreamConn) Close() error {
 	return c.Stream.Close()
 }
 
+type udpPacketAddr struct {
+	addr string
+}
+
+func (a udpPacketAddr) Network() string { return "udp" }
+func (a udpPacketAddr) String() string  { return a.addr }
+
+func parseAddrForPacketConn(address string) net.Addr {
+	trimmed := strings.TrimSpace(address)
+	if trimmed == "" {
+		return &net.UDPAddr{IP: net.IPv4zero, Port: 0}
+	}
+	if ap, err := netip.ParseAddrPort(trimmed); err == nil && ap.IsValid() {
+		return net.UDPAddrFromAddrPort(ap)
+	}
+	return udpPacketAddr{addr: trimmed}
+}
+
+// yamuxFramedPacketConn adapts a multiplexed *yamux.Stream to net.PacketConn using
+// [2-byte big-endian length][payload] datagram framing to preserve UDP message boundaries.
+type yamuxFramedPacketConn struct {
+	*yamux.Stream
+	localAddr  net.Addr
+	remoteAddr net.Addr
+	readMu     sync.Mutex
+	writeMu    sync.Mutex
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	closeErr   error
+}
+
+func newYamuxFramedPacketConn(st *yamux.Stream, remoteAddress string) *yamuxFramedPacketConn {
+	return &yamuxFramedPacketConn{
+		Stream:     st,
+		localAddr:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
+		remoteAddr: parseAddrForPacketConn(remoteAddress),
+	}
+}
+
+func (c *yamuxFramedPacketConn) LocalAddr() net.Addr {
+	return c.localAddr
+}
+
+func (c *yamuxFramedPacketConn) RemoteAddr() net.Addr {
+	return c.remoteAddr
+}
+
+func (c *yamuxFramedPacketConn) SetDeadline(t time.Time) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	return c.Stream.SetDeadline(t)
+}
+
+func (c *yamuxFramedPacketConn) SetReadDeadline(t time.Time) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	return c.Stream.SetReadDeadline(t)
+}
+
+func (c *yamuxFramedPacketConn) SetWriteDeadline(t time.Time) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	return c.Stream.SetWriteDeadline(t)
+}
+
+func (c *yamuxFramedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if c.closed.Load() {
+		return 0, nil, net.ErrClosed
+	}
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.closed.Load() {
+		return 0, nil, net.ErrClosed
+	}
+
+	var hdr [2]byte
+	if _, err := io.ReadFull(c.Stream, hdr[:]); err != nil {
+		if c.closed.Load() {
+			return 0, nil, net.ErrClosed
+		}
+		return 0, nil, err
+	}
+
+	size := int(binary.BigEndian.Uint16(hdr[:]))
+	if size == 0 {
+		return 0, nil, errors.New("ipc: invalid empty UDP datagram frame")
+	}
+
+	if size > len(p) {
+		n, err := io.ReadFull(c.Stream, p)
+		if err != nil {
+			if c.closed.Load() {
+				return n, nil, net.ErrClosed
+			}
+			return n, nil, err
+		}
+		if _, drainErr := io.CopyN(io.Discard, c.Stream, int64(size-len(p))); drainErr != nil {
+			if c.closed.Load() {
+				return n, nil, net.ErrClosed
+			}
+			return n, nil, drainErr
+		}
+		return n, c.remoteAddr, io.ErrShortBuffer
+	}
+
+	n, err := io.ReadFull(c.Stream, p[:size])
+	if err != nil {
+		if c.closed.Load() {
+			return n, nil, net.ErrClosed
+		}
+		return n, nil, err
+	}
+	return n, c.remoteAddr, nil
+}
+
+func (c *yamuxFramedPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if len(p) == 0 {
+		return 0, errors.New("ipc: UDP datagram must not be empty")
+	}
+	if len(p) > maxUDPFrameBytes {
+		return 0, fmt.Errorf("ipc: UDP datagram length %d exceeds max %d", len(p), maxUDPFrameBytes)
+	}
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+
+	frame := make([]byte, 2+len(p))
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(p)))
+	copy(frame[2:], p)
+	if err := writeAll(c.Stream, frame); err != nil {
+		if c.closed.Load() {
+			return 0, net.ErrClosed
+		}
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *yamuxFramedPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		_ = c.Stream.SetReadDeadline(time.Unix(1, 0))
+		c.closeErr = c.Stream.Close()
+	})
+	return c.closeErr
+}
+
 type yamuxTunnelDialer struct {
 	sess *yamux.Session
 }
 
-func (d *yamuxTunnelDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+var _ tun.UDPDialer = (*yamuxTunnelDialer)(nil)
+
+func (d *yamuxTunnelDialer) openDialStream(ctx context.Context, network, address string) (*yamux.Stream, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -251,9 +415,6 @@ func (d *yamuxTunnelDialer) DialContext(ctx context.Context, network, address st
 		_ = stream.SetDeadline(time.Unix(1, 0))
 		_ = stream.Close()
 	})
-	cleanupWatch := func() bool {
-		return stopWatch()
-	}
 
 	deadline := time.Now().Add(dialHandshakeTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
@@ -262,7 +423,7 @@ func (d *yamuxTunnelDialer) DialContext(ctx context.Context, network, address st
 	_ = stream.SetDeadline(deadline)
 
 	if err := writeFrame(stream, dialReq{Network: network, Address: address}); err != nil {
-		stillActive := cleanupWatch()
+		stillActive := stopWatch()
 		_ = stream.SetReadDeadline(time.Unix(1, 0))
 		_ = stream.Close()
 		if !stillActive && ctx.Err() != nil {
@@ -273,7 +434,7 @@ func (d *yamuxTunnelDialer) DialContext(ctx context.Context, network, address st
 
 	var resp dialResp
 	if err := readFrame(stream, &resp); err != nil {
-		stillActive := cleanupWatch()
+		stillActive := stopWatch()
 		_ = stream.SetReadDeadline(time.Unix(1, 0))
 		_ = stream.Close()
 		if !stillActive && ctx.Err() != nil {
@@ -282,7 +443,7 @@ func (d *yamuxTunnelDialer) DialContext(ctx context.Context, network, address st
 		return nil, fmt.Errorf("ipc: read dial response: %w", err)
 	}
 
-	if !cleanupWatch() && ctx.Err() != nil {
+	if !stopWatch() && ctx.Err() != nil {
 		_ = stream.SetReadDeadline(time.Unix(1, 0))
 		_ = stream.Close()
 		return nil, ctx.Err()
@@ -298,7 +459,23 @@ func (d *yamuxTunnelDialer) DialContext(ctx context.Context, network, address st
 		return nil, errors.New("ipc: remote dial failed")
 	}
 
+	return stream, nil
+}
+
+func (d *yamuxTunnelDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	stream, err := d.openDialStream(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
 	return &yamuxStreamConn{Stream: stream}, nil
+}
+
+func (d *yamuxTunnelDialer) DialUDP(ctx context.Context, address string) (net.PacketConn, error) {
+	stream, err := d.openDialStream(ctx, "udp", address)
+	if err != nil {
+		return nil, err
+	}
+	return newYamuxFramedPacketConn(stream, address), nil
 }
 
 // RunHelperOnConn serves RPC control streams over conn using yamux.Server and proxies outbound
@@ -894,61 +1071,161 @@ func (c *HelperTUNController) acceptDialStreams(hs *helperSession) {
 	}
 }
 
+func newDialContextWithSessionWatch(sessClose <-chan struct{}) (context.Context, func()) {
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), rpcDialTimeout)
+	if sessClose == nil {
+		return dialCtx, dialCancel
+	}
+	sessWatchDone := make(chan struct{})
+	go func() {
+		select {
+		case <-sessClose:
+			dialCancel()
+		case <-sessWatchDone:
+		}
+	}()
+	return dialCtx, func() {
+		close(sessWatchDone)
+		dialCancel()
+	}
+}
+
+func closeStreamWithError(st *yamux.Stream, errMsg string) {
+	if errMsg != "" {
+		_ = writeFrame(st, dialResp{Error: errMsg})
+	}
+	_ = st.SetReadDeadline(time.Unix(1, 0))
+	_ = st.Close()
+}
+
 func (c *HelperTUNController) handleDialStream(hs *helperSession, st *yamux.Stream) {
 	_ = st.SetReadDeadline(time.Now().Add(dialHandshakeTimeout))
 	var req dialReq
 	if err := readFrame(st, &req); err != nil {
-		_ = st.SetReadDeadline(time.Unix(1, 0))
-		_ = st.Close()
+		closeStreamWithError(st, "")
 		return
 	}
 	_ = st.SetReadDeadline(time.Time{})
 
 	dialer := hs.getDialer()
 	if dialer == nil {
-		_ = writeFrame(st, dialResp{Error: "tunnel dialer is not active"})
-		_ = st.SetReadDeadline(time.Unix(1, 0))
-		_ = st.Close()
+		closeStreamWithError(st, "tunnel dialer is not active")
 		return
 	}
 	if strings.TrimSpace(req.Network) == "" || strings.TrimSpace(req.Address) == "" {
-		_ = writeFrame(st, dialResp{Error: "invalid dial request"})
-		_ = st.SetReadDeadline(time.Unix(1, 0))
-		_ = st.Close()
+		closeStreamWithError(st, "invalid dial request")
 		return
 	}
 
-	dialCtx, dialCancel := context.WithTimeout(context.Background(), rpcDialTimeout)
-	stopWatch := context.AfterFunc(dialCtx, func() {})
-	sessWatchDone := make(chan struct{})
-	go func() {
-		select {
-		case <-hs.sess.CloseChan():
-			dialCancel()
-		case <-sessWatchDone:
+	if req.Network == "udp" {
+		udpDialer, ok := dialer.(tun.UDPDialer)
+		if !ok {
+			closeStreamWithError(st, "tunnel dialer does not support UDP")
+			return
 		}
-	}()
+		dialCtx, stopDialCtx := newDialContextWithSessionWatch(hs.sess.CloseChan())
+		targetPC, err := udpDialer.DialUDP(dialCtx, req.Address)
+		stopDialCtx()
+		if err != nil {
+			closeStreamWithError(st, err.Error())
+			return
+		}
+		if err := writeFrame(st, dialResp{OK: true}); err != nil {
+			_ = targetPC.Close()
+			closeStreamWithError(st, "")
+			return
+		}
+		proxyFramedUDPStreamAndPacketConn(st, targetPC, parseAddrForPacketConn(req.Address), hs.sess.CloseChan())
+		return
+	}
 
+	dialCtx, stopDialCtx := newDialContextWithSessionWatch(hs.sess.CloseChan())
 	targetConn, err := dialer.DialContext(dialCtx, req.Network, req.Address)
-	close(sessWatchDone)
-	_ = stopWatch()
-	dialCancel()
+	stopDialCtx()
 
 	if err != nil {
-		_ = writeFrame(st, dialResp{Error: err.Error()})
-		_ = st.SetReadDeadline(time.Unix(1, 0))
-		_ = st.Close()
+		closeStreamWithError(st, err.Error())
 		return
 	}
 
 	if err := writeFrame(st, dialResp{OK: true}); err != nil {
 		_ = targetConn.Close()
-		_ = st.SetReadDeadline(time.Unix(1, 0))
-		_ = st.Close()
+		closeStreamWithError(st, "")
 		return
 	}
 
 	proxyStreamAndConn(st, targetConn, hs.sess.CloseChan())
+}
+
+func writeToPacketConn(pc net.PacketConn, p []byte, addr net.Addr) (int, error) {
+	if uc, ok := pc.(*net.UDPConn); ok && uc.RemoteAddr() != nil {
+		return uc.Write(p)
+	}
+	n, err := pc.WriteTo(p, addr)
+	if errors.Is(err, net.ErrWriteToConnected) {
+		if w, ok := pc.(io.Writer); ok {
+			return w.Write(p)
+		}
+	}
+	return n, err
+}
+
+func proxyFramedUDPStreamAndPacketConn(st *yamux.Stream, target net.PacketConn, targetAddr net.Addr, sessClose <-chan struct{}) {
+	streamPC := newYamuxFramedPacketConn(st, "")
+	done := make(chan struct{})
+	if sessClose != nil {
+		go func() {
+			select {
+			case <-sessClose:
+				_ = target.Close()
+				_ = streamPC.Close()
+			case <-done:
+			}
+		}()
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, maxUDPFrameBytes)
+		for {
+			n, _, err := streamPC.ReadFrom(buf)
+			if n > 0 {
+				if _, wErr := writeToPacketConn(target, buf[:n], targetAddr); wErr != nil {
+					_ = target.Close()
+					_ = streamPC.Close()
+					return
+				}
+			}
+			if err != nil && !errors.Is(err, io.ErrShortBuffer) {
+				_ = target.Close()
+				_ = streamPC.Close()
+				return
+			}
+		}
+	}()
+
+	buf := make([]byte, maxUDPFrameBytes)
+	for {
+		n, _, err := target.ReadFrom(buf)
+		if n > 0 {
+			if _, wErr := streamPC.WriteTo(buf[:n], nil); wErr != nil {
+				break
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.ErrShortBuffer) {
+				continue
+			}
+			break
+		}
+	}
+
+	_ = streamPC.Close()
+	_ = target.Close()
+	wg.Wait()
+	close(done)
 }
 
 func proxyStreamAndConn(st *yamux.Stream, target net.Conn, sessClose <-chan struct{}) {
@@ -988,11 +1265,8 @@ func proxyStreamAndConn(st *yamux.Stream, target net.Conn, sessClose <-chan stru
 
 func closeWriteConn(conn net.Conn) {
 	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-		if err := cw.CloseWrite(); err == nil || !errors.Is(err, errors.ErrUnsupported) {
-			return
-		}
+		_ = cw.CloseWrite()
 	}
-	_ = conn.Close()
 }
 
 func (c *HelperTUNController) runOneShotRPC(ctx context.Context, req rpcRequest, handleResp func(rpcResponse) error) error {

@@ -1426,3 +1426,451 @@ func TestDirectTUNControllerWrapsErrTUNRollbackIncompleteOnlyWhenRollbackFails(t
 		t.Fatalf("expected ErrTUNRollbackIncomplete when rollback fails, got %v", err)
 	}
 }
+
+type localEchoUDPTunnelDialer struct {
+	localEchoTunnelDialer
+	udpCalls atomic.Int32
+	udpFn    func(ctx context.Context, address string) (net.PacketConn, error)
+}
+
+func (d *localEchoUDPTunnelDialer) DialUDP(ctx context.Context, address string) (net.PacketConn, error) {
+	d.udpCalls.Add(1)
+	if d.udpFn != nil {
+		return d.udpFn(ctx, address)
+	}
+	raddr, err := net.ResolveUDPAddr("udp", address)
+	if err != nil {
+		return nil, err
+	}
+	return net.DialUDP("udp", nil, raddr)
+}
+
+func startLocalUDPEchoServer(t *testing.T) (string, func()) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp echo: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 65536)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteTo(buf[:n], addr)
+		}
+	}()
+	return pc.LocalAddr().String(), func() {
+		_ = pc.Close()
+		wg.Wait()
+	}
+}
+
+func TestHelperIPCUDPDatagramEchoBoundaryAndTeardown(t *testing.T) {
+	udpEchoAddr, stopUDPEcho := startLocalUDPEchoServer(t)
+	defer stopUDPEcho()
+
+	routeMgr := &mockRouteManager{
+		captureSnap: splitroute.NetworkSnapshot{
+			OrigGateway:    "192.168.1.1",
+			OrigIfaceName:  "eth0",
+			OrigIfaceIndex: 2,
+			TUNIfaceName:   splitroute.TUNIfaceName,
+		},
+	}
+	tunRunner := &mockTunRunner{startIfIndex: 91}
+	helperCtrl := NewDirectTUNController(
+		TUNCapsDTO{Supported: true, IfaceName: splitroute.TUNIfaceName, TUNIPv4: splitroute.TUNIPv4Addr, TUNDNS: splitroute.TUNDNSServer},
+		routeMgr,
+		dns.NewServer,
+		func() tun.TunRunner { return tunRunner },
+		discardLogger(),
+	)
+
+	helperDone := make(chan error, 1)
+	launcher := &funcHelperLauncher{
+		launchFn: func(ctx context.Context) (io.ReadWriteCloser, func(), error) {
+			guiConn, helperConn := net.Pipe()
+			go func() {
+				helperDone <- RunHelperOnConn(context.Background(), helperConn, helperCtrl, discardLogger())
+			}()
+			return guiConn, func() { _ = guiConn.Close() }, nil
+		},
+	}
+	guiCtrl := newHelperTUNController(
+		TUNCapsDTO{Supported: true, RequiresElevation: true, IfaceName: splitroute.TUNIfaceName, TUNIPv4: splitroute.TUNIPv4Addr, TUNDNS: splitroute.TUNDNSServer},
+		launcher,
+		&mockRouteManager{isActive: false},
+		discardLogger(),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	snap, err := guiCtrl.PrepareSession(ctx)
+	if err != nil {
+		t.Fatalf("PrepareSession failed: %v", err)
+	}
+	snap.VPSPeerIP = "203.0.113.10"
+
+	// Part 1: TunnelDialer WITHOUT tun.UDPDialer must return clear error for DialUDP.
+	noUDPDialer := &localEchoTunnelDialer{}
+	if err := guiCtrl.StartTUN(ctx, TUNStartRequest{Snapshot: snap, EnableUDP: true}, noUDPDialer); err != nil {
+		t.Fatalf("StartTUN (noUDPDialer) failed: %v", err)
+	}
+	tunCfg, ok := tunRunner.LastConfig()
+	if !ok || !tunCfg.EnableUDP {
+		t.Fatalf("expected EnableUDP=true propagated to TunRunner Config, got ok=%v cfg=%+v", ok, tunCfg)
+	}
+	udpBridge, ok := tunCfg.TunnelDialer.(tun.UDPDialer)
+	if !ok {
+		t.Fatalf("expected helper TunnelDialer to implement tun.UDPDialer")
+	}
+	if pc, err := udpBridge.DialUDP(ctx, udpEchoAddr); err == nil {
+		_ = pc.Close()
+		t.Fatalf("expected DialUDP error when GUI dialer does not implement tun.UDPDialer")
+	}
+	if err := guiCtrl.Stop(ctx); err != nil {
+		t.Fatalf("Stop (part 1) failed: %v", err)
+	}
+	select {
+	case err := <-helperDone:
+		if err != nil {
+			t.Fatalf("helper (part 1) exited with error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for helper (part 1) exit")
+	}
+
+	// Part 2: Real UDP datagram echo across HelperTUNController <-> RunHelperOnConn.
+	helperDone2 := make(chan error, 1)
+	var capturedGUIConn net.Conn
+	launcher2 := &funcHelperLauncher{
+		launchFn: func(ctx context.Context) (io.ReadWriteCloser, func(), error) {
+			guiConn, helperConn := net.Pipe()
+			capturedGUIConn = guiConn
+			go func() {
+				helperDone2 <- RunHelperOnConn(context.Background(), helperConn, helperCtrl, discardLogger())
+			}()
+			return guiConn, func() { _ = guiConn.Close() }, nil
+		},
+	}
+	guiCtrl2 := newHelperTUNController(
+		TUNCapsDTO{Supported: true, RequiresElevation: true, IfaceName: splitroute.TUNIfaceName, TUNIPv4: splitroute.TUNIPv4Addr, TUNDNS: splitroute.TUNDNSServer},
+		launcher2,
+		&mockRouteManager{isActive: false},
+		discardLogger(),
+	)
+
+	udpDialer := &localEchoUDPTunnelDialer{}
+	if err := guiCtrl2.StartTUN(ctx, TUNStartRequest{Snapshot: snap, EnableUDP: true}, udpDialer); err != nil {
+		t.Fatalf("StartTUN (udpDialer) failed: %v", err)
+	}
+	tunCfg2, ok := tunRunner.LastConfig()
+	if !ok || !tunCfg2.EnableUDP {
+		t.Fatalf("expected EnableUDP=true in second TunRunner Config")
+	}
+	udpBridge2, ok := tunCfg2.TunnelDialer.(tun.UDPDialer)
+	if !ok {
+		t.Fatalf("expected helper TunnelDialer to implement tun.UDPDialer")
+	}
+
+	pc, err := udpBridge2.DialUDP(ctx, udpEchoAddr)
+	if err != nil {
+		t.Fatalf("DialUDP failed: %v", err)
+	}
+	if pc.LocalAddr() == nil {
+		_ = pc.Close()
+		t.Fatalf("expected non-nil LocalAddr() on yamuxFramedPacketConn")
+	}
+
+	// Multiple datagrams back-to-back must preserve exact message boundaries.
+	datagrams := [][]byte{
+		[]byte("pkt-one"),
+		[]byte("second-datagram-with-different-length"),
+		bytes.Repeat([]byte{0xAB}, 1400),
+	}
+	for i, pkt := range datagrams {
+		n, err := pc.WriteTo(pkt, nil)
+		if err != nil || n != len(pkt) {
+			_ = pc.Close()
+			t.Fatalf("WriteTo[%d] failed: n=%d err=%v", i, n, err)
+		}
+	}
+
+	buf := make([]byte, 4096)
+	for i, want := range datagrams {
+		_ = pc.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, from, err := pc.ReadFrom(buf)
+		if err != nil {
+			_ = pc.Close()
+			t.Fatalf("ReadFrom[%d] failed: %v", i, err)
+		}
+		if !bytes.Equal(buf[:n], want) {
+			_ = pc.Close()
+			t.Fatalf("ReadFrom[%d] boundary/content mismatch: got len %d, want len %d", i, n, len(want))
+		}
+		if from == nil || from.String() != udpEchoAddr {
+			_ = pc.Close()
+			t.Fatalf("ReadFrom[%d] addr = %v, want %s", i, from, udpEchoAddr)
+		}
+	}
+	_ = pc.SetReadDeadline(time.Time{})
+
+	// Empty and oversize (>65535) datagrams must be rejected.
+	if _, err := pc.WriteTo([]byte{}, nil); err == nil {
+		_ = pc.Close()
+		t.Fatalf("expected empty datagram WriteTo to fail")
+	}
+	if _, err := pc.WriteTo(make([]byte, 65536), nil); err == nil {
+		_ = pc.Close()
+		t.Fatalf("expected >65535 datagram WriteTo to fail")
+	}
+
+	// Close() must unblock an active ReadFrom cleanly.
+	readUnblocked := make(chan error, 1)
+	go func() {
+		b := make([]byte, 2048)
+		_, _, err := pc.ReadFrom(b)
+		readUnblocked <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if err := pc.Close(); err != nil {
+		t.Fatalf("PacketConn.Close failed: %v", err)
+	}
+	select {
+	case err := <-readUnblocked:
+		if err == nil {
+			t.Fatalf("expected ReadFrom to return error after Close()")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for ReadFrom to unblock on Close()")
+	}
+
+	// Session disconnect while a second UDP PacketConn is open must tear down cleanly without hangs/leaks.
+	pc2, err := udpBridge2.DialUDP(ctx, udpEchoAddr)
+	if err != nil {
+		t.Fatalf("second DialUDP failed: %v", err)
+	}
+	pc2ReadDone := make(chan error, 1)
+	go func() {
+		b := make([]byte, 2048)
+		_, _, err := pc2.ReadFrom(b)
+		pc2ReadDone <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+	_ = capturedGUIConn.Close()
+
+	select {
+	case err := <-pc2ReadDone:
+		if err == nil {
+			t.Fatalf("expected pc2.ReadFrom to fail on session disconnect")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for pc2.ReadFrom unblock on session disconnect")
+	}
+	_ = pc2.Close()
+
+	select {
+	case err := <-helperDone2:
+		if err != nil {
+			t.Fatalf("helper (part 2) exited with error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for helper (part 2) exit")
+	}
+}
+
+type unsupportedCloseWriteConn struct {
+	net.Conn
+	closeWriteCalls *atomic.Int32
+}
+
+func (c *unsupportedCloseWriteConn) CloseWrite() error {
+	if c.closeWriteCalls != nil {
+		c.closeWriteCalls.Add(1)
+	}
+	return errors.ErrUnsupported
+}
+
+type noHalfCloseConn struct {
+	net.Conn
+}
+
+func TestHelperIPC_TCPHalfCloseUnsupportedCloseWrite(t *testing.T) {
+	routeMgr := &mockRouteManager{
+		captureSnap: splitroute.NetworkSnapshot{
+			OrigGateway:    "192.0.2.1",
+			OrigIfaceName:  "eth0",
+			OrigIfaceIndex: 3,
+			TUNIfaceName:   splitroute.TUNIfaceName,
+		},
+	}
+	tunRunner := &mockTunRunner{startIfIndex: 61}
+	helperCtrl := NewDirectTUNController(
+		TUNCapsDTO{Supported: true},
+		routeMgr,
+		dns.NewServer,
+		func() tun.TunRunner { return tunRunner },
+		discardLogger(),
+	)
+
+	guiConn, helperConn := net.Pipe()
+	helperDone := make(chan error, 1)
+	go func() {
+		helperDone <- RunHelperOnConn(context.Background(), helperConn, helperCtrl, discardLogger())
+	}()
+
+	launcher := &funcHelperLauncher{
+		launchFn: func(ctx context.Context) (io.ReadWriteCloser, func(), error) {
+			return guiConn, func() { _ = guiConn.Close() }, nil
+		},
+	}
+	guiCtrl := newHelperTUNController(
+		TUNCapsDTO{Supported: true, RequiresElevation: true},
+		launcher,
+		&mockRouteManager{},
+		discardLogger(),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	snap, err := guiCtrl.PrepareSession(ctx)
+	if err != nil {
+		t.Fatalf("PrepareSession failed: %v", err)
+	}
+	snap.VPSPeerIP = "203.0.113.44"
+
+	const (
+		wantReq = "GET /stream HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	)
+	chunks := []string{
+		"data: chunk-1\n\n",
+		"data: chunk-2\n\n",
+		"data: chunk-3\n\n",
+	}
+	wantResp := strings.Join(chunks, "")
+
+	var mode atomic.Int32 // 0 = ErrUnsupported, 1 = no CloseWrite method
+	var cwCalls atomic.Int32
+	serverErrs := make(chan error, 4)
+
+	dialer := &localEchoTunnelDialer{
+		override: func(ctx context.Context, network, address string) (net.Conn, error) {
+			clientSide, serverSide := net.Pipe()
+			go func() {
+				defer serverSide.Close()
+				reqBuf := make([]byte, len(wantReq))
+				if _, err := io.ReadFull(serverSide, reqBuf); err != nil {
+					serverErrs <- fmt.Errorf("server ReadFull request: %w", err)
+					return
+				}
+				if string(reqBuf) != wantReq {
+					serverErrs <- fmt.Errorf("server request mismatch: got %q want %q", reqBuf, wantReq)
+					return
+				}
+				// Pause briefly after client half-close before streaming multi-chunk response.
+				time.Sleep(30 * time.Millisecond)
+				for i, chunk := range chunks {
+					if i > 0 {
+						time.Sleep(10 * time.Millisecond)
+					}
+					if _, err := io.WriteString(serverSide, chunk); err != nil {
+						serverErrs <- fmt.Errorf("server write chunk %d: %w", i, err)
+						return
+					}
+				}
+				serverErrs <- nil
+			}()
+			if mode.Load() == 0 {
+				return &unsupportedCloseWriteConn{Conn: clientSide, closeWriteCalls: &cwCalls}, nil
+			}
+			return noHalfCloseConn{Conn: clientSide}, nil
+		},
+	}
+
+	req := TUNStartRequest{
+		Snapshot:      snap,
+		BypassIranLAN: true,
+		EnableIPv6:    true,
+		EnableUDP:     true,
+		BlockUDP443:   true,
+	}
+	if err := guiCtrl.StartTUN(ctx, req, dialer); err != nil {
+		t.Fatalf("StartTUN failed: %v", err)
+	}
+
+	tunCfg, ok := tunRunner.LastConfig()
+	if !ok {
+		t.Fatalf("expected TunRunner.Start to be called")
+	}
+	if !tunCfg.BlockUDP443 {
+		t.Fatalf("expected BlockUDP443=true propagated to TunRunner Config, got %+v", tunCfg)
+	}
+
+	runStream := func(t *testing.T) {
+		t.Helper()
+		c, err := tunCfg.TunnelDialer.DialContext(ctx, "tcp", "example.com:443")
+		if err != nil {
+			t.Fatalf("DialContext failed: %v", err)
+		}
+		defer c.Close()
+
+		if _, err := io.WriteString(c, wantReq); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+		cw, ok := c.(interface{ CloseWrite() error })
+		if !ok {
+			t.Fatalf("expected yamux conn to implement CloseWrite")
+		}
+		if err := cw.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite failed: %v", err)
+		}
+
+		got, err := io.ReadAll(c)
+		if err != nil {
+			t.Fatalf("ReadAll response failed: %v", err)
+		}
+		if string(got) != wantResp {
+			t.Fatalf("response mismatch: got %q want %q", string(got), wantResp)
+		}
+		select {
+		case sErr := <-serverErrs:
+			if sErr != nil {
+				t.Fatalf("server error: %v", sErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for server goroutine")
+		}
+	}
+
+	t.Run("CloseWrite returns ErrUnsupported", func(t *testing.T) {
+		mode.Store(0)
+		runStream(t)
+		if cwCalls.Load() == 0 {
+			t.Fatalf("expected target CloseWrite() to be invoked")
+		}
+	})
+
+	t.Run("CloseWrite not implemented", func(t *testing.T) {
+		mode.Store(1)
+		runStream(t)
+	})
+
+	if err := guiCtrl.Stop(ctx); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	select {
+	case err := <-helperDone:
+		if err != nil {
+			t.Fatalf("RunHelperOnConn exited with error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for helper exit")
+	}
+}

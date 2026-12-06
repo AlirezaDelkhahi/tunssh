@@ -3,6 +3,7 @@ package profile
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -478,5 +479,405 @@ func TestFileStore_ConcurrentAccess(t *testing.T) {
 	wantRemaining := workers * (iters / 2)
 	if len(remaining) != wantRemaining {
 		t.Fatalf("remaining profiles = %d, want %d", len(remaining), wantRemaining)
+	}
+}
+
+func testRealityPublicKeyBytes() []byte {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	return key
+}
+
+func validVLESSRealityProfile() Profile {
+	return Profile{
+		Name:          "Germany VLESS Reality",
+		Host:          "vless.example.com",
+		Port:          443,
+		Protocol:      ProtocolVLESS,
+		BypassIranLAN: true,
+		PreferredMode: ModeProxy,
+		VLESS: &VLESSConfig{
+			Flow:        "xtls-rprx-vision",
+			Encryption:  "none",
+			Network:     "tcp",
+			Security:    "reality",
+			SNI:         "www.cloudflare.com",
+			Fingerprint: "chrome",
+			PublicKey:   base64.RawURLEncoding.EncodeToString(testRealityPublicKeyBytes()),
+			ShortID:     "a1b2c3d4",
+			SpiderX:     "/cdn-cgi/trace",
+			ALPN:        []string{"h2", "http/1.1"},
+			EnableUDP:   true,
+		},
+	}
+}
+
+func TestProfile_EffectiveProtocolAndLegacyProfilesJSON(t *testing.T) {
+	if got := (Profile{}).EffectiveProtocol(); got != ProtocolSSH {
+		t.Fatalf("empty Profile.EffectiveProtocol() = %q, want %q", got, ProtocolSSH)
+	}
+	if got := (Profile{Protocol: ProtocolSSH}).EffectiveProtocol(); got != ProtocolSSH {
+		t.Fatalf("ssh Profile.EffectiveProtocol() = %q, want %q", got, ProtocolSSH)
+	}
+	if got := (Profile{Protocol: ProtocolVLESS}).EffectiveProtocol(); got != ProtocolVLESS {
+		t.Fatalf("vless Profile.EffectiveProtocol() = %q, want %q", got, ProtocolVLESS)
+	}
+
+	dir := t.TempDir()
+	profilesPath := filepath.Join(dir, "profiles.json")
+	legacyJSON := `[
+  {
+    "id": "legacy-ssh-1",
+    "name": "Legacy SSH",
+    "host": "legacy.example.com",
+    "port": 22,
+    "username": "root",
+    "auth_type": "key",
+    "bypass_iran_lan": true,
+    "preferred_mode": "tun",
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-02T00:00:00Z"
+  }
+]`
+	if err := os.WriteFile(profilesPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy profiles.json: %v", err)
+	}
+
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore(legacy) error: %v", err)
+	}
+	got, err := store.Get(context.Background(), "legacy-ssh-1")
+	if err != nil {
+		t.Fatalf("Get(legacy-ssh-1) error: %v", err)
+	}
+	if got.EffectiveProtocol() != ProtocolSSH {
+		t.Fatalf("legacy EffectiveProtocol() = %q, want %q", got.EffectiveProtocol(), ProtocolSSH)
+	}
+	if got.Protocol != ProtocolSSH {
+		t.Fatalf("legacy normalized Protocol = %q, want %q", got.Protocol, ProtocolSSH)
+	}
+	if got.VLESS != nil {
+		t.Fatalf("legacy VLESS = %+v, want nil", got.VLESS)
+	}
+	if got.Username != "root" || got.AuthType != AuthKey || got.PreferredMode != ModeTUN {
+		t.Fatalf("unexpected legacy profile fields: %+v", got)
+	}
+
+	// Unknown nested field inside vless must still be rejected by DisallowUnknownFields.
+	badNested := `[{"id":"v1","name":"V","host":"v.com","port":443,"protocol":"vless","preferred_mode":"proxy","vless":{"network":"tcp","security":"none","enable_udp":true,"unknown_field":"x"}}]`
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, "profiles.json"), []byte(badNested), 0o600); err != nil {
+		t.Fatalf("write bad nested profiles.json: %v", err)
+	}
+	if _, err := NewFileStore(badDir); err == nil {
+		t.Fatal("expected error loading unknown nested field in vless object")
+	}
+}
+
+func TestFileStore_VLESSValidationAndNormalization(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore error: %v", err)
+	}
+	ctx := context.Background()
+
+	canonicalPBK := base64.RawURLEncoding.EncodeToString(testRealityPublicKeyBytes())
+	paddedStdPBK := base64.StdEncoding.EncodeToString(testRealityPublicKeyBytes())
+
+	t.Run("save_reload_and_normalize_reality_vision", func(t *testing.T) {
+		in := Profile{
+			Name:          "Normalized Reality",
+			Host:          "norm.example.com",
+			Port:          443,
+			Protocol:      ProtocolVLESS,
+			Username:      "should-be-cleared",
+			AuthType:      AuthPassword,
+			BypassIranLAN: true,
+			VLESS: &VLESSConfig{
+				Flow:        "  XTLS-RPRX-VISION ",
+				Encryption:  "  NONE ",
+				Network:     " RAW ",
+				Security:    " REALITY ",
+				SNI:         " www.cloudflare.com ",
+				Fingerprint: " CHROME ",
+				PublicKey:   " " + paddedStdPBK + " ",
+				ShortID:     " A1B2C3D4 ",
+				SpiderX:     " /path ",
+				ALPN:        []string{" h2 ", "", "   ", "http/1.1"},
+				EnableUDP:   true,
+			},
+		}
+
+		saved, err := store.Save(ctx, in)
+		if err != nil {
+			t.Fatalf("Save error: %v", err)
+		}
+		if saved.EffectiveProtocol() != ProtocolVLESS {
+			t.Fatalf("EffectiveProtocol() = %q, want %q", saved.EffectiveProtocol(), ProtocolVLESS)
+		}
+		if saved.Username != "" || saved.AuthType != "" {
+			t.Fatalf("expected SSH fields cleared on VLESS, got username=%q auth_type=%q", saved.Username, saved.AuthType)
+		}
+		if saved.PreferredMode != ModeProxy {
+			t.Fatalf("PreferredMode = %q, want %q", saved.PreferredMode, ModeProxy)
+		}
+		if saved.VLESS == nil {
+			t.Fatal("saved.VLESS is nil")
+		}
+		if saved.VLESS.Flow != "xtls-rprx-vision" {
+			t.Fatalf("Flow = %q, want xtls-rprx-vision", saved.VLESS.Flow)
+		}
+		if saved.VLESS.Encryption != "none" {
+			t.Fatalf("Encryption = %q, want none", saved.VLESS.Encryption)
+		}
+		if saved.VLESS.Network != "tcp" {
+			t.Fatalf("Network = %q, want tcp", saved.VLESS.Network)
+		}
+		if saved.VLESS.Security != "reality" {
+			t.Fatalf("Security = %q, want reality", saved.VLESS.Security)
+		}
+		if saved.VLESS.SNI != "www.cloudflare.com" {
+			t.Fatalf("SNI = %q, want www.cloudflare.com", saved.VLESS.SNI)
+		}
+		if saved.VLESS.Fingerprint != "chrome" {
+			t.Fatalf("Fingerprint = %q, want chrome", saved.VLESS.Fingerprint)
+		}
+		if saved.VLESS.PublicKey != canonicalPBK {
+			t.Fatalf("PublicKey = %q, want %q", saved.VLESS.PublicKey, canonicalPBK)
+		}
+		if saved.VLESS.ShortID != "a1b2c3d4" {
+			t.Fatalf("ShortID = %q, want a1b2c3d4", saved.VLESS.ShortID)
+		}
+		if saved.VLESS.SpiderX != "/path" {
+			t.Fatalf("SpiderX = %q, want /path", saved.VLESS.SpiderX)
+		}
+		if !reflect.DeepEqual(saved.VLESS.ALPN, []string{"h2", "http/1.1"}) {
+			t.Fatalf("ALPN = %v, want [h2 http/1.1]", saved.VLESS.ALPN)
+		}
+
+		reloaded, err := NewFileStore(dir)
+		if err != nil {
+			t.Fatalf("reload NewFileStore error: %v", err)
+		}
+		got, err := reloaded.Get(ctx, saved.ID)
+		if err != nil {
+			t.Fatalf("reloaded Get error: %v", err)
+		}
+		if !reflect.DeepEqual(got, saved) {
+			t.Fatalf("reloaded VLESS profile mismatch:\n got: %+v\nwant: %+v", got, saved)
+		}
+
+		rawBytes, err := os.ReadFile(filepath.Join(dir, "profiles.json"))
+		if err != nil {
+			t.Fatalf("read profiles.json: %v", err)
+		}
+		if bytes.Contains(rawBytes, []byte("vless_uuid")) {
+			t.Fatalf("profiles.json must never contain vless_uuid: %s", string(rawBytes))
+		}
+	})
+
+	validConfigs := []struct {
+		name string
+		cfg  VLESSConfig
+		want func(*testing.T, *VLESSConfig)
+	}{
+		{
+			name: "defaults_tcp_none",
+			cfg:  VLESSConfig{EnableUDP: true},
+			want: func(t *testing.T, c *VLESSConfig) {
+				if c.Network != "tcp" || c.Security != "none" || c.Encryption != "none" {
+					t.Fatalf("unexpected defaults: %+v", c)
+				}
+			},
+		},
+		{
+			name: "tls_ws",
+			cfg: VLESSConfig{
+				Network:       "ws",
+				Security:      "tls",
+				SNI:           "ws.example.com",
+				Host:          "ws.example.com",
+				Path:          "/ws",
+				AllowInsecure: true,
+				ALPN:          []string{"http/1.1"},
+				EnableUDP:     false,
+			},
+		},
+		{
+			name: "tls_tcp_vision",
+			cfg: VLESSConfig{
+				Network:   "tcp",
+				Security:  "tls",
+				Flow:      "xtls-rprx-vision",
+				SNI:       "tls.example.com",
+				EnableUDP: true,
+			},
+		},
+		{
+			name: "reality_grpc",
+			cfg: VLESSConfig{
+				Network:     "grpc",
+				Security:    "reality",
+				SNI:         "www.google.com",
+				PublicKey:   canonicalPBK,
+				ServiceName: "grpc-svc",
+				Mode:        "gun",
+				EnableUDP:   true,
+			},
+		},
+		{
+			name: "reality_xhttp",
+			cfg: VLESSConfig{
+				Network:   "xhttp",
+				Security:  "reality",
+				SNI:       "www.microsoft.com",
+				PublicKey: canonicalPBK,
+				Host:      "cdn.example.com",
+				Path:      "/xhttp",
+				Mode:      "auto",
+				EnableUDP: true,
+			},
+		},
+		{
+			name: "tls_httpupgrade",
+			cfg: VLESSConfig{
+				Network:   "httpupgrade",
+				Security:  "tls",
+				SNI:       "up.example.com",
+				Host:      "up.example.com",
+				Path:      "/upgrade",
+				EnableUDP: true,
+			},
+		},
+	}
+
+	for _, tc := range validConfigs {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			p := Profile{
+				Name:     "VLESS " + tc.name,
+				Host:     "example.com",
+				Port:     443,
+				Protocol: ProtocolVLESS,
+				VLESS:    tc.cfg.Clone(),
+			}
+			saved, err := store.Save(ctx, p)
+			if err != nil {
+				t.Fatalf("Save(%s) unexpected error: %v", tc.name, err)
+			}
+			if tc.want != nil {
+				tc.want(t, saved.VLESS)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name   string
+		mutate func(*Profile)
+	}{
+		{"unknown_protocol", func(p *Profile) { p.Protocol = Protocol("trojan") }},
+		{"ssh_with_vless_config", func(p *Profile) {
+			*p = validSampleProfile()
+			p.VLESS = &VLESSConfig{Network: "tcp", Security: "none"}
+		}},
+		{"vless_nil_config", func(p *Profile) { p.VLESS = nil }},
+		{"vless_with_pinned_host_key", func(p *Profile) {
+			p.PinnedHostKey = &HostKeyPin{Algorithm: "ssh-ed25519", SHA256: "SHA256:abc"}
+		}},
+		{"unsupported_network", func(p *Profile) { p.VLESS.Network = "kcp" }},
+		{"unsupported_security", func(p *Profile) { p.VLESS.Security = "xtls" }},
+		{"unsupported_encryption", func(p *Profile) { p.VLESS.Encryption = "aes-128-gcm" }},
+		{"unsupported_flow", func(p *Profile) { p.VLESS.Flow = "xtls-rprx-direct" }},
+		{"vision_with_security_none", func(p *Profile) {
+			p.VLESS.Security = "none"
+			p.VLESS.Flow = "xtls-rprx-vision"
+		}},
+		{"vision_with_grpc", func(p *Profile) {
+			p.VLESS.Network = "grpc"
+			p.VLESS.Flow = "xtls-rprx-vision"
+		}},
+		{"vision_with_ws", func(p *Profile) {
+			p.VLESS.Network = "ws"
+			p.VLESS.Security = "tls"
+			p.VLESS.Flow = "xtls-rprx-vision"
+		}},
+		{"vision_with_xhttp", func(p *Profile) {
+			p.VLESS.Network = "xhttp"
+			p.VLESS.Flow = "xtls-rprx-vision"
+		}},
+		{"reality_with_ws", func(p *Profile) {
+			p.VLESS.Network = "ws"
+			p.VLESS.Flow = ""
+		}},
+		{"reality_with_httpupgrade", func(p *Profile) {
+			p.VLESS.Network = "httpupgrade"
+			p.VLESS.Flow = ""
+		}},
+		{"reality_empty_sni", func(p *Profile) { p.VLESS.SNI = "   " }},
+		{"reality_empty_public_key", func(p *Profile) { p.VLESS.PublicKey = "" }},
+		{"reality_invalid_public_key_b64", func(p *Profile) { p.VLESS.PublicKey = "not!valid!base64!" }},
+		{"reality_wrong_len_public_key", func(p *Profile) {
+			p.VLESS.PublicKey = base64.RawURLEncoding.EncodeToString(make([]byte, 16))
+		}},
+		{"reality_odd_short_id", func(p *Profile) { p.VLESS.ShortID = "abc" }},
+		{"reality_too_long_short_id", func(p *Profile) { p.VLESS.ShortID = "0123456789abcdef00" }},
+		{"reality_non_hex_short_id", func(p *Profile) { p.VLESS.ShortID = "zz11" }},
+		{"reality_spider_x_no_leading_slash", func(p *Profile) { p.VLESS.SpiderX = "index.html" }},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			p := validVLESSRealityProfile()
+			tc.mutate(&p)
+			if _, err := store.Save(ctx, p); !errors.Is(err, ErrInvalidProfile) {
+				t.Fatalf("Save(%s) error = %v, want ErrInvalidProfile", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestProfile_VLESSCloneIsolation(t *testing.T) {
+	var nilCfg *VLESSConfig
+	if nilCfg.Clone() != nil {
+		t.Fatal("(*VLESSConfig)(nil).Clone() must return nil")
+	}
+
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore error: %v", err)
+	}
+	ctx := context.Background()
+
+	in := validVLESSRealityProfile()
+	saved, err := store.Save(ctx, in)
+	if err != nil {
+		t.Fatalf("Save error: %v", err)
+	}
+
+	// Mutate caller input and returned structs/slices.
+	in.VLESS.SNI = "mutated-in"
+	in.VLESS.ALPN[0] = "mutated-in-alpn"
+	saved.VLESS.SNI = "mutated-saved"
+	saved.VLESS.ALPN[0] = "mutated-saved-alpn"
+
+	got, err := store.Get(ctx, saved.ID)
+	if err != nil {
+		t.Fatalf("Get error: %v", err)
+	}
+	if got.VLESS.SNI != "www.cloudflare.com" || got.VLESS.ALPN[0] != "h2" {
+		t.Fatalf("internal VLESS state mutated via input/save return: %+v", got.VLESS)
+	}
+	got.VLESS.ALPN[0] = "mutated-get-alpn"
+
+	list, err := store.List(ctx)
+	if err != nil {
+		t.Fatalf("List error: %v", err)
+	}
+	if len(list) != 1 || list[0].VLESS.ALPN[0] != "h2" {
+		t.Fatalf("internal VLESS ALPN mutated via Get return: %+v", list)
 	}
 }

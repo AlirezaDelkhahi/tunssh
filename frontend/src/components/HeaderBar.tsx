@@ -7,6 +7,7 @@ import {
   LockIcon,
   PlusIcon,
   ShareIcon,
+  ShieldCheckIcon,
 } from "./Icons";
 
 interface HeaderBarProps {
@@ -17,6 +18,41 @@ interface HeaderBarProps {
   onNewProfile: () => void;
   onEditProfile: () => void;
   onOpenShare: () => void;
+}
+
+function getProfileMeta(profile: ProfileView): {
+  isVless: boolean;
+  tagLabel: string;
+  tagClass: string;
+} {
+  const isVless = (profile.protocol ?? "ssh") === "vless";
+  if (isVless) {
+    const sec = profile.vless?.security ?? "none";
+    if (sec === "reality") {
+      return {
+        isVless: true,
+        tagLabel: "REALITY",
+        tagClass: "mini-tag mini-tag--reality",
+      };
+    }
+    if (sec === "tls") {
+      return {
+        isVless: true,
+        tagLabel: "VLESS+TLS",
+        tagClass: "mini-tag mini-tag--tls",
+      };
+    }
+    return {
+      isVless: true,
+      tagLabel: "VLESS",
+      tagClass: "mini-tag mini-tag--vless",
+    };
+  }
+  return {
+    isVless: false,
+    tagLabel: profile.auth_type === "key" ? "KEY" : "PAM",
+    tagClass: "mini-tag",
+  };
 }
 
 export function HeaderBar({
@@ -95,6 +131,8 @@ export function HeaderBar({
     }
   };
 
+  const activeMeta = activeProfile ? getProfileMeta(activeProfile) : null;
+
   return (
     <header className="header-bar">
       <div
@@ -118,19 +156,28 @@ export function HeaderBar({
             disabled
               ? "Disconnect active tunnel to switch profiles"
               : activeProfile
-                ? `${activeProfile.name} • ${activeProfile.host}:${activeProfile.port}`
+                ? `${activeProfile.name} (${activeMeta?.tagLabel}) • ${activeProfile.host}:${activeProfile.port}`
                 : "Create or import a profile"
           }
         >
           {activeProfile ? (
             <span className="profile-select__value">
-              {activeProfile.pinned_host_key && (
+              {activeMeta?.isVless ? (
                 <span
-                  className="tofu-badge"
-                  title={`Pinned Host Key: ${activeProfile.pinned_host_key.algorithm} ${activeProfile.pinned_host_key.sha256}`}
+                  className="tofu-badge tofu-badge--vless"
+                  title={`${activeMeta.tagLabel} (${activeProfile.vless?.network?.toUpperCase() ?? "TCP"})`}
                 >
-                  <LockIcon size={12} />
+                  <ShieldCheckIcon size={12} />
                 </span>
+              ) : (
+                activeProfile.pinned_host_key && (
+                  <span
+                    className="tofu-badge"
+                    title={`Pinned Host Key: ${activeProfile.pinned_host_key.algorithm} ${activeProfile.pinned_host_key.sha256}`}
+                  >
+                    <LockIcon size={12} />
+                  </span>
+                )
               )}
               <span className="profile-select__name">{activeProfile.name}</span>
               <span className="profile-select__sep" aria-hidden="true">
@@ -150,11 +197,12 @@ export function HeaderBar({
           <ul
             className="profile-select__menu"
             role="listbox"
-            aria-label="SSH tunnel profiles"
+            aria-label="Tunnel profiles"
           >
             {profiles.map((profile, idx) => {
               const isSelected = profile.id === activeProfile?.id;
               const isHighlighted = idx === focusedIndex;
+              const meta = getProfileMeta(profile);
               return (
                 <li key={profile.id} role="option" aria-selected={isSelected}>
                   <button
@@ -166,7 +214,14 @@ export function HeaderBar({
                     }}
                   >
                     <span className="profile-select__option-main">
-                      {profile.pinned_host_key ? (
+                      {meta.isVless ? (
+                        <span
+                          className="tofu-badge tofu-badge--vless"
+                          title={`${meta.tagLabel} profile`}
+                        >
+                          <ShieldCheckIcon size={12} />
+                        </span>
+                      ) : profile.pinned_host_key ? (
                         <span
                           className="tofu-badge"
                           title="Pinned SHA-256 host key"
@@ -183,13 +238,15 @@ export function HeaderBar({
                           {profile.name}
                         </span>
                         <span className="profile-select__option-host" dir="ltr">
-                          {profile.username}@{profile.host}:{profile.port}
+                          {meta.isVless
+                            ? `${profile.host}:${profile.port}`
+                            : `${profile.username}@${profile.host}:${profile.port}`}
                         </span>
                       </span>
                     </span>
                     <span className="profile-select__option-meta">
-                      <span className="mini-tag">
-                        {profile.auth_type === "key" ? "KEY" : "PAM"}
+                      <span className={meta.tagClass}>
+                        {meta.tagLabel}
                       </span>
                       {isSelected && <CheckIcon size={14} />}
                     </span>
@@ -206,7 +263,7 @@ export function HeaderBar({
           type="button"
           className="action-chip action-chip--primary"
           onClick={onNewProfile}
-          title="Add new SSH profile"
+          title="Add new SSH or VLESS profile"
         >
           <PlusIcon size={13} />
           <span>New</span>
@@ -229,7 +286,7 @@ export function HeaderBar({
           type="button"
           className="action-chip"
           onClick={onOpenShare}
-          title="Share or import sshtun:// link"
+          title="Share or import sshtun:// or vless:// link"
           aria-label="Share / Import"
         >
           <ShareIcon size={13} />

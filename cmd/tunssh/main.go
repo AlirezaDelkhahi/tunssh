@@ -18,6 +18,7 @@ import (
 	"github.com/AlirezaDelkhahi/tunssh/internal/recovery"
 	"github.com/AlirezaDelkhahi/tunssh/internal/sshclient"
 	"github.com/AlirezaDelkhahi/tunssh/internal/sysproxy"
+	"github.com/AlirezaDelkhahi/tunssh/internal/vless"
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
@@ -157,6 +158,7 @@ func run() error {
 
 	secretStore := profile.NewAutoSecretStore(configDir)
 	engine := sshclient.NewClient()
+	vlessEngine := vless.NewClient()
 	sysProxy := sysproxy.NewManager()
 
 	recStore, err := recovery.NewFileRecoveryStore(configDir)
@@ -186,16 +188,17 @@ func run() error {
 	)
 
 	appSvc, err := app.NewAppService(app.Config{
-		Profiles:  profileStore,
-		Secrets:   secretStore,
-		Engine:    engine,
-		SysProxy:  sysProxy,
-		Restorer:  restorer,
-		TUN:       tunCtrl,
-		Emitter:   bridge,
-		Scrubber:  scrubber,
-		LogBuffer: logBuffer,
-		Logger:    logger,
+		Profiles:    profileStore,
+		Secrets:     secretStore,
+		Engine:      engine,
+		VLESSEngine: vlessEngine,
+		SysProxy:    sysProxy,
+		Restorer:    restorer,
+		TUN:         tunCtrl,
+		Emitter:     bridge,
+		Scrubber:    scrubber,
+		LogBuffer:   logBuffer,
+		Logger:      logger,
 		ProxyConfig: proxy.Config{
 			SOCKSAddr: proxy.DefaultSOCKSAddr,
 			HTTPAddr:  proxy.DefaultHTTPAddr,

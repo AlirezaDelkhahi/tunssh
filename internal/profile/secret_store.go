@@ -51,6 +51,11 @@ var keyringSecretFields = []struct {
 		get:  func(s ProfileSecrets) string { return s.KeyPassphrase },
 		set:  func(s *ProfileSecrets, v string) { s.KeyPassphrase = v },
 	},
+	{
+		name: "vless_uuid",
+		get:  func(s ProfileSecrets) string { return s.VLESSUUID },
+		set:  func(s *ProfileSecrets, v string) { s.VLESSUUID = v },
+	},
 }
 
 // KeyringSecretStore persists credentials in the OS keyring via github.com/zalando/go-keyring.

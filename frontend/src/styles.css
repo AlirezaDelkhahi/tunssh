@@ -322,6 +322,11 @@ kbd {
   font-size: 14px;
 }
 
+.tofu-badge--vless {
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+}
+
 .profile-select__menu {
   position: absolute;
   top: calc(100% + 6px);
@@ -781,6 +786,10 @@ kbd {
 
 .segmented--sm {
   padding: 3px;
+}
+
+.segmented--3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .segmented__btn {
@@ -1829,6 +1838,138 @@ kbd {
   color: #fecaca;
 }
 
+.mini-tag--reality {
+  background: rgba(34, 197, 94, 0.16);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.28);
+}
+
+.mini-tag--tls {
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
+  border: 1px solid rgba(59, 130, 246, 0.28);
+}
+
+.mini-tag--vless {
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+}
+
+/* VLESS Form Controls */
+.vless-quick-import {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: rgba(59, 130, 246, 0.06);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+}
+
+.quick-import-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.quick-import-row .input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.quick-import-feedback {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.quick-import-feedback--ok {
+  color: #86efac;
+}
+
+.quick-import-feedback--error {
+  color: #fca5a5;
+}
+
+.transport-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+}
+
+.transport-pill {
+  flex: 1 1 auto;
+  min-height: 28px;
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease,
+    border-color 0.15s ease;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.transport-pill:hover:not(:disabled):not(.is-active) {
+  color: var(--text-primary);
+  background-color: rgba(148, 163, 184, 0.08);
+}
+
+.transport-pill.is-active {
+  background-color: var(--bg-elevated);
+  border-color: rgba(59, 130, 246, 0.45);
+  color: var(--text-primary);
+}
+
+.transport-pill:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.vless-section {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+}
+
+.vless-section__title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.field-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 380px) {
+  .field-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.field__hint--warn {
+  color: #fde68a;
+}
+
 /* Host Key Boxes */
 .pinned-key-box,
 .fp-box {
@@ -2033,12 +2174,24 @@ kbd {
   flex-wrap: wrap;
 }
 
-.inspect-card__hostkey {
+.inspect-card__hostkey,
+.inspect-card__endpoint {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 11.5px;
   color: var(--text-muted);
+  min-width: 0;
+}
+
+.inspect-card__endpoint-text {
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.inspect-card__endpoint-text code {
+  font-size: 11px;
+  color: #93c5fd;
 }
 
 .status-badge {

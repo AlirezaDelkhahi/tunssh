@@ -184,11 +184,14 @@ export function ShareModal({
       setImportError(null);
       return undefined;
     }
-    if (!trimmed.startsWith("sshtun://v1/")) {
+    const isSupportedPrefix =
+      trimmed.startsWith("sshtun://v1/") ||
+      trimmed.toLowerCase().startsWith("vless://");
+    if (!isSupportedPrefix) {
       lastInspectedLinkRef.current = "";
       setInspectMeta(null);
       setAllowPlainImport(false);
-      setImportError("Share link must start with sshtun://v1/");
+      setImportError("Share link must start with sshtun://v1/ or vless://");
       return undefined;
     }
 
@@ -229,19 +232,33 @@ export function ShareModal({
   }
 
   const strength = evaluatePassphraseStrength(exportPassphrase);
+  const selectedProfile =
+    profiles.find((p) => p.id === selectedProfileId) ?? null;
+  const isSelectedVless = (selectedProfile?.protocol ?? "ssh") === "vless";
+
+  const isInspectVless = inspectMeta?.protocol === "vless";
+  const isInspectPlain = Boolean(
+    inspectMeta && (inspectMeta.mode === "plain" || isInspectVless),
+  );
+  const isInspectEnc = Boolean(
+    inspectMeta && inspectMeta.mode === "enc" && !isInspectVless,
+  );
 
   const handleExportSubmit = async (unsafePlain: boolean) => {
     if (!selectedProfileId) {
       setExportError("Select a profile to export.");
       return;
     }
-    if (!unsafePlain && !exportPassphrase) {
+    const effectivePlain = isSelectedVless ? true : unsafePlain;
+    if (!effectivePlain && !exportPassphrase) {
       setExportError("Enter an encryption passphrase before generating a link.");
       return;
     }
-    if (unsafePlain && !plainRiskAccepted) {
+    if (effectivePlain && !plainRiskAccepted) {
       setExportError(
-        "Confirm the unencrypted share risk checkbox before copying.",
+        isSelectedVless
+          ? "Confirm the plaintext UUID warning before exporting the vless:// link."
+          : "Confirm the unencrypted share risk checkbox before copying.",
       );
       return;
     }
@@ -255,8 +272,8 @@ export function ShareModal({
     try {
       const link = await onExport(
         selectedProfileId,
-        unsafePlain ? "" : exportPassphrase,
-        unsafePlain,
+        effectivePlain ? "" : exportPassphrase,
+        effectivePlain,
       );
       setGeneratedLink(link);
       const copied = await copyToClipboard(link);
@@ -272,18 +289,18 @@ export function ShareModal({
     e.preventDefault();
     const trimmed = importLink.trim();
     if (!trimmed) {
-      setImportError("Paste an sshtun://v1/... link first.");
+      setImportError("Paste an sshtun://v1/... or vless://... link first.");
       return;
     }
     if (!inspectMeta) {
       setImportError("Wait for link verification or fix the link format.");
       return;
     }
-    if (inspectMeta.mode === "enc" && !importPassphrase) {
+    if (isInspectEnc && !importPassphrase) {
       setImportError("Enter the share link passphrase to decrypt.");
       return;
     }
-    if (inspectMeta.mode === "plain" && !allowPlainImport) {
+    if (isInspectPlain && !allowPlainImport) {
       setImportError(
         "Confirm that you understand this unencrypted link exposes credentials in plaintext.",
       );
@@ -295,8 +312,8 @@ export function ShareModal({
     try {
       await onImport(
         trimmed,
-        inspectMeta.mode === "enc" ? importPassphrase : "",
-        inspectMeta.mode === "plain" ? allowPlainImport : false,
+        isInspectEnc ? importPassphrase : "",
+        isInspectPlain ? allowPlainImport : false,
       );
       onClose();
     } catch (err) {
@@ -332,7 +349,8 @@ export function ShareModal({
                 Share &amp; Import Profile
               </h2>
               <p className="modal-subtitle">
-                Portable <code dir="ltr">sshtun://v1/...</code> links with TOFU host-key pinning
+                Portable <code dir="ltr">sshtun://v1/...</code> &amp;{" "}
+                <code dir="ltr">vless://...</code> profile links
               </p>
             </div>
           </div>
@@ -389,6 +407,7 @@ export function ShareModal({
                     value={selectedProfileId}
                     onChange={(e) => {
                       setSelectedProfileId(e.target.value);
+                      setPlainRiskAccepted(false);
                       setGeneratedLink("");
                       setGeneratedCopied(false);
                       setQrDataUrl("");
@@ -398,64 +417,115 @@ export function ShareModal({
                   >
                     {profiles.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.name} ({p.host}:{p.port})
+                        {p.name} — {(p.protocol ?? "ssh") === "vless" ? "VLESS" : "SSH"} ({p.host}:{p.port})
                       </option>
                     ))}
                   </select>
                 </div>
 
-                <div className="field">
-                  <div className="field__label-row">
-                    <label htmlFor="share-export-pass" className="field__label">
-                      Encryption Passphrase (Argon2id + AES-256-GCM)
-                    </label>
-                    <span className={`strength-label strength-label--${strength.colorToken}`}>
-                      {strength.label}
-                    </span>
-                  </div>
-                  <div className="input-with-addon">
-                    <input
-                      id="share-export-pass"
-                      type={showExportPass ? "text" : "password"}
-                      className="input"
-                      value={exportPassphrase}
-                      onChange={(e) => setExportPassphrase(e.target.value)}
-                      placeholder="Choose a passphrase to share separately"
-                      autoComplete="new-password"
-                    />
+                {isSelectedVless ? (
+                  <>
+                    <div className="inspect-card">
+                      <div className="inspect-card__row">
+                        <span className="mini-tag mini-tag--vless">VLESS URI</span>
+                        <span className="status-badge status-badge--danger">
+                          <AlertTriangleIcon size={12} />
+                          <span>Standard Plaintext Format</span>
+                        </span>
+                      </div>
+                      <p className="helper-note">
+                        VLESS profiles export as a standard <code dir="ltr">vless://...</code>{" "}
+                        URI &amp; QR code compatible with Xray, v2rayN, Hiddify, and mobile clients
+                        (without encrypted <code dir="ltr">sshtun://</code> wrapping).
+                      </p>
+                    </div>
+
+                    <div className="inline-alert inline-alert--error">
+                      <label className="checkbox-row checkbox-row--danger">
+                        <input
+                          type="checkbox"
+                          checked={plainRiskAccepted}
+                          onChange={(e) =>
+                            setPlainRiskAccepted(e.target.checked)
+                          }
+                        />
+                        <span>
+                          I understand this <code dir="ltr">vless://</code> URI and QR code
+                          contain my plaintext UUID and server parameters.
+                        </span>
+                      </label>
+                    </div>
+
                     <button
                       type="button"
-                      className="input-addon-btn"
-                      onClick={() => setShowExportPass((v) => !v)}
-                      aria-label={showExportPass ? "Hide passphrase" : "Show passphrase"}
+                      className="btn btn--primary btn--full"
+                      disabled={exportBusy || !plainRiskAccepted}
+                      onClick={() => handleExportSubmit(true)}
                     >
-                      {showExportPass ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}
+                      <ShareIcon size={14} />
+                      <span>
+                        {exportBusy
+                          ? "Generating vless:// Link..."
+                          : "Export & Copy vless:// Link"}
+                      </span>
                     </button>
-                  </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="field">
+                      <div className="field__label-row">
+                        <label htmlFor="share-export-pass" className="field__label">
+                          Encryption Passphrase (Argon2id + AES-256-GCM)
+                        </label>
+                        <span className={`strength-label strength-label--${strength.colorToken}`}>
+                          {strength.label}
+                        </span>
+                      </div>
+                      <div className="input-with-addon">
+                        <input
+                          id="share-export-pass"
+                          type={showExportPass ? "text" : "password"}
+                          className="input"
+                          value={exportPassphrase}
+                          onChange={(e) => setExportPassphrase(e.target.value)}
+                          placeholder="Choose a passphrase to share separately"
+                          autoComplete="new-password"
+                        />
+                        <button
+                          type="button"
+                          className="input-addon-btn"
+                          onClick={() => setShowExportPass((v) => !v)}
+                          aria-label={showExportPass ? "Hide passphrase" : "Show passphrase"}
+                        >
+                          {showExportPass ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}
+                        </button>
+                      </div>
 
-                  <div className="strength-meter" aria-hidden="true">
-                    {[1, 2, 3, 4].map((step) => (
-                      <span
-                        key={step}
-                        className={`strength-meter__bar ${
-                          strength.score >= step ? `is-${strength.colorToken}` : ""
-                        }`}
-                      />
-                    ))}
-                  </div>
-                </div>
+                      <div className="strength-meter" aria-hidden="true">
+                        {[1, 2, 3, 4].map((step) => (
+                          <span
+                            key={step}
+                            className={`strength-meter__bar ${
+                              strength.score >= step ? `is-${strength.colorToken}` : ""
+                            }`}
+                          />
+                        ))}
+                      </div>
+                    </div>
 
-                <button
-                  type="button"
-                  className="btn btn--primary btn--full"
-                  disabled={exportBusy || !exportPassphrase}
-                  onClick={() => handleExportSubmit(false)}
-                >
-                  <LockIcon size={14} />
-                  <span>
-                    {exportBusy ? "Encrypting Link..." : "Copy Encrypted Link"}
-                  </span>
-                </button>
+                    <button
+                      type="button"
+                      className="btn btn--primary btn--full"
+                      disabled={exportBusy || !exportPassphrase}
+                      onClick={() => handleExportSubmit(false)}
+                    >
+                      <LockIcon size={14} />
+                      <span>
+                        {exportBusy ? "Encrypting Link..." : "Copy Encrypted Link"}
+                      </span>
+                    </button>
+                  </>
+                )}
 
                 {generatedLink && (
                   <div className="share-result">
@@ -465,7 +535,9 @@ export function ShareModal({
                         <span>
                           {generatedCopied
                             ? "Link copied to clipboard"
-                            : "Share link generated"}
+                            : isSelectedVless
+                              ? "vless:// URI generated"
+                              : "Share link generated"}
                         </span>
                       </span>
                       <button
@@ -482,7 +554,9 @@ export function ShareModal({
                       </button>
                     </div>
                     <code className="share-result__preview" dir="ltr">
-                      {generatedLink.slice(0, 56)}...
+                      {generatedLink.length > 64
+                        ? `${generatedLink.slice(0, 64)}...`
+                        : generatedLink}
                     </code>
                     {qrTooLarge ? (
                       <p className="helper-note">
@@ -495,7 +569,11 @@ export function ShareModal({
                           <img
                             className="share-qr__img"
                             src={qrDataUrl}
-                            alt="sshtun share QR code"
+                            alt={
+                              isSelectedVless
+                                ? "VLESS share QR code"
+                                : "sshtun share QR code"
+                            }
                             width={200}
                             height={200}
                           />
@@ -505,50 +583,52 @@ export function ShareModal({
                   </div>
                 )}
 
-                <div className="advanced-box">
-                  <button
-                    type="button"
-                    className="advanced-box__toggle"
-                    onClick={() => setAdvancedOpen((v) => !v)}
-                    aria-expanded={advancedOpen}
-                  >
-                    <span>Advanced: Unencrypted Quick-Share</span>
-                    {advancedOpen ? (
-                      <ChevronUpIcon size={14} />
-                    ) : (
-                      <ChevronDownIcon size={14} />
-                    )}
-                  </button>
+                {!isSelectedVless && (
+                  <div className="advanced-box">
+                    <button
+                      type="button"
+                      className="advanced-box__toggle"
+                      onClick={() => setAdvancedOpen((v) => !v)}
+                      aria-expanded={advancedOpen}
+                    >
+                      <span>Advanced: Unencrypted Quick-Share</span>
+                      {advancedOpen ? (
+                        <ChevronUpIcon size={14} />
+                      ) : (
+                        <ChevronDownIcon size={14} />
+                      )}
+                    </button>
 
-                  {advancedOpen && (
-                    <div className="advanced-box__body">
-                      <div className="inline-alert inline-alert--error">
-                        <label className="checkbox-row checkbox-row--danger">
-                          <input
-                            type="checkbox"
-                            checked={plainRiskAccepted}
-                            onChange={(e) =>
-                              setPlainRiskAccepted(e.target.checked)
-                            }
-                          />
-                          <span>
-                            Anyone who reads this link (chat history, clipboard,
-                            ISP) can read your VPS password/private key!
-                          </span>
-                        </label>
+                    {advancedOpen && (
+                      <div className="advanced-box__body">
+                        <div className="inline-alert inline-alert--error">
+                          <label className="checkbox-row checkbox-row--danger">
+                            <input
+                              type="checkbox"
+                              checked={plainRiskAccepted}
+                              onChange={(e) =>
+                                setPlainRiskAccepted(e.target.checked)
+                              }
+                            />
+                            <span>
+                              Anyone who reads this link (chat history, clipboard,
+                              ISP) can read your VPS password/private key!
+                            </span>
+                          </label>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn--danger-outline btn--full btn--sm"
+                          disabled={exportBusy || !plainRiskAccepted}
+                          onClick={() => handleExportSubmit(true)}
+                        >
+                          <AlertTriangleIcon size={13} />
+                          <span>Copy Unencrypted Link</span>
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn--danger-outline btn--full btn--sm"
-                        disabled={exportBusy || !plainRiskAccepted}
-                        onClick={() => handleExportSubmit(true)}
-                      >
-                        <AlertTriangleIcon size={13} />
-                        <span>Copy Unencrypted Link</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
+                    )}
+                  </div>
+                )}
 
                 {exportError && (
                   <div className="inline-alert inline-alert--error" role="alert">
@@ -572,7 +652,7 @@ export function ShareModal({
                 rows={3}
                 value={importLink}
                 onChange={(e) => setImportLink(e.target.value)}
-                placeholder="sshtun://v1/..."
+                placeholder="sshtun://v1/... or vless://..."
                 spellCheck={false}
               />
             </div>
@@ -584,10 +664,13 @@ export function ShareModal({
             {inspectMeta && (
               <div className="inspect-card">
                 <div className="inspect-card__row">
-                  <span className="mini-tag" dir="ltr">
-                    v{inspectMeta.version}
+                  <span
+                    className={`mini-tag ${isInspectVless ? "mini-tag--vless" : ""}`}
+                    dir="ltr"
+                  >
+                    {isInspectVless ? "VLESS" : `v${inspectMeta.version}`}
                   </span>
-                  {inspectMeta.mode === "enc" ? (
+                  {isInspectEnc ? (
                     <span className="status-badge status-badge--ok">
                       <LockIcon size={12} />
                       <span>Encrypted (Argon2id + AES-GCM)</span>
@@ -600,20 +683,38 @@ export function ShareModal({
                   )}
                 </div>
 
-                <div className="inspect-card__hostkey">
-                  <ShieldCheckIcon size={13} />
-                  <span>
-                    {inspectMeta.mode === "enc"
-                      ? "Encrypted payload — host key status verified after decryption"
-                      : inspectMeta.has_host_key
-                        ? "Includes pinned SSH host key (TOFU protected)"
-                        : "No pinned host key included — will prompt on first connect"}
-                  </span>
-                </div>
+                {isInspectVless ? (
+                  <div className="inspect-card__endpoint">
+                    <ShieldCheckIcon size={13} />
+                    <span className="inspect-card__endpoint-text">
+                      {inspectMeta.name && (
+                        <strong>{inspectMeta.name}</strong>
+                      )}
+                      {inspectMeta.host && (
+                        <code dir="ltr">
+                          {inspectMeta.name ? " • " : ""}
+                          {inspectMeta.host}
+                          {inspectMeta.port ? `:${inspectMeta.port}` : ""}
+                        </code>
+                      )}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="inspect-card__hostkey">
+                    <ShieldCheckIcon size={13} />
+                    <span>
+                      {isInspectEnc
+                        ? "Encrypted payload — host key status verified after decryption"
+                        : inspectMeta.has_host_key
+                          ? "Includes pinned SSH host key (TOFU protected)"
+                          : "No pinned host key included — will prompt on first connect"}
+                    </span>
+                  </div>
+                )}
               </div>
             )}
 
-            {inspectMeta?.mode === "enc" && (
+            {isInspectEnc && (
               <div className="field">
                 <label htmlFor="share-import-pass" className="field__label">
                   Decryption Passphrase
@@ -640,7 +741,7 @@ export function ShareModal({
               </div>
             )}
 
-            {inspectMeta?.mode === "plain" && (
+            {isInspectPlain && (
               <div className="inline-alert inline-alert--error">
                 <label className="checkbox-row checkbox-row--danger">
                   <input
@@ -649,8 +750,9 @@ export function ShareModal({
                     onChange={(e) => setAllowPlainImport(e.target.checked)}
                   />
                   <span>
-                    Warning: This link is unencrypted. Confirm to import plaintext
-                    credentials into your vault.
+                    {isInspectVless
+                      ? "Warning: vless:// links contain your plaintext UUID and server parameters. Confirm to import into your vault."
+                      : "Warning: This link is unencrypted. Confirm to import plaintext credentials into your vault."}
                   </span>
                 </label>
               </div>
@@ -677,8 +779,8 @@ export function ShareModal({
                 disabled={
                   importBusy ||
                   !inspectMeta ||
-                  (inspectMeta.mode === "enc" && !importPassphrase) ||
-                  (inspectMeta.mode === "plain" && !allowPlainImport)
+                  (isInspectEnc && !importPassphrase) ||
+                  (isInspectPlain && !allowPlainImport)
                 }
               >
                 {importBusy ? "Importing..." : "Import Profile"}

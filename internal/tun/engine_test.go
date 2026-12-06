@@ -34,9 +34,33 @@ type recordedDial struct {
 }
 
 type mockDialer struct {
-	mu    sync.Mutex
-	calls []recordedDial
-	fn    func(ctx context.Context, network, address string) (net.Conn, error)
+	mu       sync.Mutex
+	calls    []recordedDial
+	udpCalls []string
+	fn       func(ctx context.Context, network, address string) (net.Conn, error)
+}
+
+type mockUDPDialer struct {
+	*mockDialer
+	udpFn func(ctx context.Context, address string) (net.PacketConn, error)
+}
+
+func (m *mockUDPDialer) DialUDP(ctx context.Context, address string) (net.PacketConn, error) {
+	m.mu.Lock()
+	m.udpCalls = append(m.udpCalls, address)
+	m.mu.Unlock()
+	if m.udpFn != nil {
+		return m.udpFn(ctx, address)
+	}
+	return nil, errors.New("mockUDPDialer: no DialUDP function configured")
+}
+
+func (m *mockDialer) UDPCalls() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, len(m.udpCalls))
+	copy(out, m.udpCalls)
+	return out
 }
 
 func (m *mockDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -306,6 +330,34 @@ func TestCustomProxy_DialUDP_FastRejectsNonDNS(t *testing.T) {
 			_ = pc.Close()
 		}
 		t.Fatalf("empty DNSUDPAddr port 53: err = %v, want ErrUDPDropped", err)
+	}
+
+	// EnableUDP=false (default) must fast-reject even if TunnelDialer implements UDPDialer.
+	ud := &mockUDPDialer{
+		mockDialer: &mockDialer{},
+		udpFn: func(ctx context.Context, address string) (net.PacketConn, error) {
+			return nil, errors.New("should not be called when EnableUDP=false")
+		},
+	}
+	pDisabled := NewCustomProxy(Config{
+		TunnelDialer: ud,
+		DNSUDPAddr:   "127.0.0.1:5353",
+	})
+	defer pDisabled.Close()
+	if pc, err := pDisabled.DialUDP(&M.Metadata{
+		Network: M.UDP,
+		SrcIP:   netip.MustParseAddr("198.18.0.1"),
+		SrcPort: 40001,
+		DstIP:   netip.MustParseAddr("1.1.1.1"),
+		DstPort: 443,
+	}); !errors.Is(err, ErrUDPDropped) {
+		if pc != nil {
+			_ = pc.Close()
+		}
+		t.Fatalf("EnableUDP=false with UDPDialer: err = %v, want ErrUDPDropped", err)
+	}
+	if calls := ud.UDPCalls(); len(calls) != 0 {
+		t.Fatalf("expected 0 DialUDP calls when EnableUDP=false, got %v", calls)
 	}
 }
 
@@ -1108,5 +1160,712 @@ func TestRunner_FastRejectHandlers_TCPResetAndUDPDrop(t *testing.T) {
 			tcpOut.Flags().Contains(header.TCPFlagSyn|header.TCPFlagAck) {
 			gotSynAck = true
 		}
+	}
+}
+
+func startUDPEchoServer(t *testing.T) (string, func()) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp echo: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteTo(buf[:n], addr)
+		}
+	}()
+	return pc.LocalAddr().String(), func() {
+		_ = pc.Close()
+		wg.Wait()
+	}
+}
+
+func buildIPv6UDPPacket(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, payload []byte) []byte {
+	udpLen := header.UDPMinimumSize + len(payload)
+	totalLen := header.IPv6MinimumSize + udpLen
+	pkt := make([]byte, totalLen)
+
+	srcAddr := tcpip.AddrFrom16(srcIP.As16())
+	dstAddr := tcpip.AddrFrom16(dstIP.As16())
+
+	ipHdr := header.IPv6(pkt[:header.IPv6MinimumSize])
+	ipHdr.Encode(&header.IPv6Fields{
+		PayloadLength:     uint16(udpLen),
+		TransportProtocol: header.UDPProtocolNumber,
+		HopLimit:          64,
+		SrcAddr:           srcAddr,
+		DstAddr:           dstAddr,
+	})
+
+	udpHdr := header.UDP(pkt[header.IPv6MinimumSize:])
+	udpHdr.Encode(&header.UDPFields{
+		SrcPort: srcPort,
+		DstPort: dstPort,
+		Length:  uint16(udpLen),
+	})
+	copy(pkt[header.IPv6MinimumSize+header.UDPMinimumSize:], payload)
+	xsum := checksum.Checksum(payload, header.PseudoHeaderChecksum(header.UDPProtocolNumber, srcAddr, dstAddr, uint16(udpLen)))
+	udpHdr.SetChecksum(^udpHdr.CalculateChecksum(xsum))
+	return pkt
+}
+
+func TestCustomProxy_DialUDP_EnableUDPForwardsAndEnforcesPolicy(t *testing.T) {
+	echoAddr, stopEcho := startUDPEchoServer(t)
+	defer stopEcho()
+	echoUDPAddr, err := net.ResolveUDPAddr("udp", echoAddr)
+	if err != nil {
+		t.Fatalf("resolve echo addr: %v", err)
+	}
+
+	wantDNSReply := []byte("dns-reply-with-enable-udp")
+	dnsAddr, dnsReceivedCh, stopDNS := startUDPDNSResponder(t, wantDNSReply)
+	defer stopDNS()
+
+	// 1. EnableUDP=true with a dialer that does NOT implement UDPDialer still drops non-:53 UDP.
+	pNoUDP := NewCustomProxy(Config{
+		EnableUDP:    true,
+		TunnelDialer: &mockDialer{},
+		DNSUDPAddr:   dnsAddr,
+	})
+	defer pNoUDP.Close()
+	if pc, err := pNoUDP.DialUDP(&M.Metadata{
+		Network: M.UDP,
+		DstIP:   netip.MustParseAddr("1.1.1.1"),
+		DstPort: 443,
+	}); !errors.Is(err, ErrUDPDropped) {
+		if pc != nil {
+			_ = pc.Close()
+		}
+		t.Fatalf("EnableUDP=true without UDPDialer: err = %v, want ErrUDPDropped", err)
+	}
+
+	// 2. EnableUDP=true with UDPDialer forwards public IPv4 UDP, rewrites ReadFrom addr,
+	// tracks Rx/Tx bytes, rejects local TUN & blocked IPv6, and keeps :53 on local DNS.
+	var dialCtxRef context.Context
+	ud := &mockUDPDialer{
+		mockDialer: &mockDialer{},
+		udpFn: func(ctx context.Context, address string) (net.PacketConn, error) {
+			dialCtxRef = ctx
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// Return an unconnected loopback PacketConn that writes to echoUDPAddr so ReadFrom
+			// receives from 127.0.0.1:<port>, verifying trackedUDPPacketConn rewrites addr to origDst.
+			lp, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			return &fixedTargetPacketConn{PacketConn: lp, target: echoUDPAddr}, nil
+		},
+	}
+
+	p := NewCustomProxy(Config{
+		IPv4CIDR:      DefaultIPv4CIDR,
+		IPv6CIDR:      DefaultIPv6CIDR,
+		EnableIPv6:    true,
+		BlockIPv6Data: true,
+		EnableUDP:     true,
+		TunnelDialer:  ud,
+		DNSUDPAddr:    dnsAddr,
+	})
+	defer p.Close()
+
+	// Local TUN IPv4/IPv6 non-:53 UDP must be rejected without dialing.
+	for _, localDst := range []string{"198.18.0.2", "fd98:18::2"} {
+		if pc, err := p.DialUDP(&M.Metadata{
+			Network: M.UDP,
+			SrcIP:   netip.MustParseAddr("198.18.0.1"),
+			SrcPort: 50100,
+			DstIP:   netip.MustParseAddr(localDst),
+			DstPort: 853,
+		}); !errors.Is(err, ErrLocalTUNRejected) {
+			if pc != nil {
+				_ = pc.Close()
+			}
+			t.Fatalf("%s:853 err = %v, want ErrLocalTUNRejected", localDst, err)
+		}
+	}
+
+	// Blocked IPv6 non-:53 UDP must be rejected without dialing.
+	if pc, err := p.DialUDP(&M.Metadata{
+		Network: M.UDP,
+		SrcIP:   netip.MustParseAddr("fd98:18::1"),
+		SrcPort: 50101,
+		DstIP:   netip.MustParseAddr("2606:4700:4700::1111"),
+		DstPort: 443,
+	}); !errors.Is(err, ErrIPv6Blocked) {
+		if pc != nil {
+			_ = pc.Close()
+		}
+		t.Fatalf("IPv6:443 err = %v, want ErrIPv6Blocked", err)
+	}
+	if calls := ud.UDPCalls(); len(calls) != 0 {
+		t.Fatalf("expected 0 DialUDP calls for rejected local/IPv6 targets, got %v", calls)
+	}
+
+	// Public IPv4 UDP :443 forwards through UDPDialer.
+	md := &M.Metadata{
+		Network: M.UDP,
+		SrcIP:   netip.MustParseAddr("198.18.0.1"),
+		SrcPort: 50102,
+		DstIP:   netip.MustParseAddr("93.184.216.34"),
+		DstPort: 443,
+	}
+	pc, err := p.DialUDP(md)
+	if err != nil {
+		t.Fatalf("DialUDP(93.184.216.34:443) failed: %v", err)
+	}
+	if calls := ud.UDPCalls(); len(calls) != 1 || calls[0] != "93.184.216.34:443" {
+		_ = pc.Close()
+		t.Fatalf("unexpected DialUDP calls: %v", calls)
+	}
+	if dialCtxRef == nil {
+		_ = pc.Close()
+		t.Fatal("expected non-nil dialCtx passed to UDPDialer.DialUDP")
+	}
+
+	// PacketConn must still work after DialUDP returned (its lifetime is NOT tied to dialCtx).
+	payload := []byte("hello-udp-tunnel")
+	if n, err := pc.WriteTo(payload, md.UDPAddr()); err != nil || n != len(payload) {
+		_ = pc.Close()
+		t.Fatalf("WriteTo failed: n=%d err=%v", n, err)
+	}
+	_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	rn, from, err := pc.ReadFrom(buf)
+	if err != nil {
+		_ = pc.Close()
+		t.Fatalf("ReadFrom failed: %v", err)
+	}
+	if !bytes.Equal(buf[:rn], payload) {
+		_ = pc.Close()
+		t.Fatalf("ReadFrom payload = %q, want %q", buf[:rn], payload)
+	}
+	if from == nil || from.String() != "93.184.216.34:443" {
+		_ = pc.Close()
+		t.Fatalf("ReadFrom addr = %v, want 93.184.216.34:443 (symmetricNATPacketConn)", from)
+	}
+	if p.TxBytes() != uint64(len(payload)) || p.RxBytes() != uint64(len(payload)) {
+		_ = pc.Close()
+		t.Fatalf("unexpected counters rx=%d tx=%d, want %d/%d", p.RxBytes(), p.TxBytes(), len(payload), len(payload))
+	}
+
+	// Closing CustomProxy must close active trackedUDPPacketConn too.
+	if err := p.Close(); err != nil {
+		t.Fatalf("CustomProxy.Close failed: %v", err)
+	}
+	if _, _, err := pc.ReadFrom(buf); err == nil {
+		t.Fatal("expected ReadFrom on trackedUDPPacketConn to fail after CustomProxy.Close")
+	}
+
+	// UDP :53 still redirects to local DNSUDPAddr without calling UDPDialer.
+	pDNS := NewCustomProxy(Config{
+		EnableUDP:    true,
+		TunnelDialer: ud,
+		DNSUDPAddr:   dnsAddr,
+	})
+	defer pDNS.Close()
+	dnsMD := &M.Metadata{
+		Network: M.UDP,
+		SrcIP:   netip.MustParseAddr("198.18.0.1"),
+		SrcPort: 50103,
+		DstIP:   netip.MustParseAddr("198.18.0.2"),
+		DstPort: 53,
+	}
+	dnsPC, err := pDNS.DialUDP(dnsMD)
+	if err != nil {
+		t.Fatalf("DialUDP(:53) with EnableUDP=true failed: %v", err)
+	}
+	defer dnsPC.Close()
+	if _, err := dnsPC.WriteTo([]byte("dns-q"), dnsMD.UDPAddr()); err != nil {
+		t.Fatalf("WriteTo(:53) failed: %v", err)
+	}
+	select {
+	case <-dnsReceivedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for DNS query")
+	}
+	if calls := ud.UDPCalls(); len(calls) != 1 {
+		t.Fatalf("expected UDP :53 not to call UDPDialer, got %v", calls)
+	}
+}
+
+type fixedTargetPacketConn struct {
+	net.PacketConn
+	target net.Addr
+}
+
+func (f *fixedTargetPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return f.PacketConn.WriteTo(p, f.target)
+}
+
+func TestRunner_EnableUDP_ForwardsIPv4UDPAndRejectsLocalAndBlockedIPv6(t *testing.T) {
+	echoAddr, stopEcho := startUDPEchoServer(t)
+	defer stopEcho()
+	echoUDPAddr, err := net.ResolveUDPAddr("udp", echoAddr)
+	if err != nil {
+		t.Fatalf("resolve echo addr: %v", err)
+	}
+
+	wantDNSReply := []byte("dns-ok-enable-udp")
+	dnsUDPAddr, dnsReceivedCh, stopDNS := startUDPDNSResponder(t, wantDNSReply)
+	defer stopDNS()
+
+	mockDev := newMockChannelDevice("tunssh-udp0", 1380)
+	ud := &mockUDPDialer{
+		mockDialer: &mockDialer{},
+		udpFn: func(ctx context.Context, address string) (net.PacketConn, error) {
+			lp, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			return &fixedTargetPacketConn{PacketConn: lp, target: echoUDPAddr}, nil
+		},
+	}
+
+	runtime.GC()
+	time.Sleep(30 * time.Millisecond)
+	baseline := runtime.NumGoroutine()
+
+	runner := newRunnerWithOpener(func(name string, mtu int, ipv4CIDR, ipv6CIDR string, enableIPv6 bool) (device.Device, int, error) {
+		return mockDev, 44, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := runner.Start(ctx, Config{
+		IfaceName:     "tunssh-udp0",
+		MTU:           1380,
+		IPv4CIDR:      DefaultIPv4CIDR,
+		IPv6CIDR:      DefaultIPv6CIDR,
+		EnableIPv6:    true,
+		BlockIPv6Data: true,
+		EnableUDP:     true,
+		TunnelDialer:  ud,
+		DNSUDPAddr:    dnsUDPAddr,
+	}); err != nil {
+		t.Fatalf("Runner.Start failed: %v", err)
+	}
+
+	// 1. Local TUN UDP (198.18.0.2:853) must be fast-rejected before UDPDialer.
+	localPkt := buildIPv4UDPPacket(
+		netip.MustParseAddr("198.18.0.1"),
+		netip.MustParseAddr("198.18.0.2"),
+		54400,
+		853,
+		[]byte("local-tun-probe"),
+	)
+	pbLocal := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(localPkt)})
+	mockDev.InjectInbound(header.IPv4ProtocolNumber, pbLocal)
+	pbLocal.DecRef()
+
+	// 2. Blocked IPv6 UDP ([2606:4700:4700::1111]:443) must be fast-rejected before UDPDialer.
+	v6Pkt := buildIPv6UDPPacket(
+		netip.MustParseAddr("fd98:18::1"),
+		netip.MustParseAddr("2606:4700:4700::1111"),
+		54401,
+		443,
+		[]byte("ipv6-quic-probe"),
+	)
+	pbV6 := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(v6Pkt)})
+	mockDev.InjectInbound(header.IPv6ProtocolNumber, pbV6)
+	pbV6.DecRef()
+
+	// Drain any ICMP unreachable packets emitted for the two rejected packets.
+	for i := 0; i < 2; i++ {
+		dCtx, dCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		if p := mockDev.ReadContext(dCtx); p != nil {
+			p.DecRef()
+		}
+		dCancel()
+	}
+
+	if calls := ud.UDPCalls(); len(calls) != 0 {
+		t.Fatalf("expected 0 DialUDP calls for rejected local/IPv6 UDP packets, got %v", calls)
+	}
+
+	// 3. Public IPv4 UDP (93.184.216.34:443) must forward through gVisor -> UDPDialer -> echo -> symmetricNATPacketConn -> gVisor!
+	wantPayload := []byte("real-udp-datagram-roundtrip")
+	pubPkt := buildIPv4UDPPacket(
+		netip.MustParseAddr("198.18.0.1"),
+		netip.MustParseAddr("93.184.216.34"),
+		54402,
+		443,
+		wantPayload,
+	)
+	pbPub := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(pubPkt)})
+	mockDev.InjectInbound(header.IPv4ProtocolNumber, pbPub)
+	pbPub.DecRef()
+
+	readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer readCancel()
+	var gotEcho bool
+	for !gotEcho {
+		outPkt := mockDev.ReadContext(readCtx)
+		if outPkt == nil {
+			t.Fatal("timed out waiting for forwarded UDP echo reply from gVisor stack")
+		}
+		b := outPkt.ToView().AsSlice()
+		outPkt.DecRef()
+		if len(b) < header.IPv4MinimumSize {
+			continue
+		}
+		ipOut := header.IPv4(b)
+		if ipOut.TransportProtocol() != header.UDPProtocolNumber {
+			continue
+		}
+		udpOut := header.UDP(ipOut.Payload())
+		if ipOut.SourceAddress() == tcpip.AddrFrom4(netip.MustParseAddr("93.184.216.34").As4()) &&
+			udpOut.SourcePort() == 443 && udpOut.DestinationPort() == 54402 {
+			if !bytes.Equal(udpOut.Payload(), wantPayload) {
+				t.Fatalf("UDP echo payload = %q, want %q", udpOut.Payload(), wantPayload)
+			}
+			gotEcho = true
+		}
+	}
+
+	if calls := ud.UDPCalls(); len(calls) != 1 || calls[0] != "93.184.216.34:443" {
+		t.Fatalf("expected DialUDP call to 93.184.216.34:443, got %v", calls)
+	}
+	if st := runner.Stats(); st.TxBytes < uint64(len(wantPayload)) || st.RxBytes < uint64(len(wantPayload)) {
+		t.Fatalf("expected Runner.Stats() to reflect UDP bytes (>= %d), got rx=%d tx=%d", len(wantPayload), st.RxBytes, st.TxBytes)
+	}
+
+	// 4. UDP :53 still goes to local DNSUDPAddr without calling UDPDialer.
+	dnsPkt := buildIPv4UDPPacket(
+		netip.MustParseAddr("198.18.0.1"),
+		netip.MustParseAddr("198.18.0.2"),
+		54403,
+		53,
+		[]byte("dns-with-udp-on"),
+	)
+	pbDNS := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(dnsPkt)})
+	mockDev.InjectInbound(header.IPv4ProtocolNumber, pbDNS)
+	pbDNS.DecRef()
+
+	select {
+	case got := <-dnsReceivedCh:
+		if string(got) != "dns-with-udp-on" {
+			t.Fatalf("DNS listener got %q, want %q", got, "dns-with-udp-on")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for UDP :53 packet")
+	}
+	if calls := ud.UDPCalls(); len(calls) != 1 {
+		t.Fatalf("expected UDP :53 not to invoke UDPDialer, got %v", calls)
+	}
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stopCancel()
+	if err := runner.Stop(stopCtx); err != nil {
+		t.Fatalf("Runner.Stop failed: %v", err)
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= baseline {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > baseline {
+		buf := make([]byte, 64*1024)
+		n := runtime.Stack(buf, true)
+		t.Fatalf("goroutine leak after EnableUDP Stop: got %d, baseline %d\n%s", got, baseline, buf[:n])
+	}
+}
+
+func TestCustomProxy_DialUDP_BlockUDP443(t *testing.T) {
+	echoAddr, stopEcho := startUDPEchoServer(t)
+	defer stopEcho()
+	echoUDPAddr, err := net.ResolveUDPAddr("udp", echoAddr)
+	if err != nil {
+		t.Fatalf("resolve echo addr: %v", err)
+	}
+
+	wantDNSReply := []byte("dns-reply-block-udp443")
+	dnsAddr, dnsReceivedCh, stopDNS := startUDPDNSResponder(t, wantDNSReply)
+	defer stopDNS()
+
+	ud := &mockUDPDialer{
+		mockDialer: &mockDialer{},
+		udpFn: func(ctx context.Context, address string) (net.PacketConn, error) {
+			lp, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			return &fixedTargetPacketConn{PacketConn: lp, target: echoUDPAddr}, nil
+		},
+	}
+
+	p := NewCustomProxy(Config{
+		IPv4CIDR:     DefaultIPv4CIDR,
+		EnableUDP:    true,
+		BlockUDP443:  true,
+		TunnelDialer: ud,
+		DNSUDPAddr:   dnsAddr,
+	})
+	defer p.Close()
+
+	// 1. UDP :443 must be rejected with ErrUDPDropped without calling UDPDialer.
+	if pc, err := p.DialUDP(&M.Metadata{
+		Network: M.UDP,
+		SrcIP:   netip.MustParseAddr("198.18.0.1"),
+		SrcPort: 50200,
+		DstIP:   netip.MustParseAddr("93.184.216.34"),
+		DstPort: 443,
+	}); !errors.Is(err, ErrUDPDropped) {
+		if pc != nil {
+			_ = pc.Close()
+		}
+		t.Fatalf("UDP:443 with BlockUDP443=true: err = %v, want ErrUDPDropped", err)
+	}
+	if calls := ud.UDPCalls(); len(calls) != 0 {
+		t.Fatalf("expected 0 DialUDP calls for blocked UDP:443, got %v", calls)
+	}
+
+	// 2. Non-443 IPv4 UDP (e.g., :3478) must still forward through UDPDialer.
+	md3478 := &M.Metadata{
+		Network: M.UDP,
+		SrcIP:   netip.MustParseAddr("198.18.0.1"),
+		SrcPort: 50201,
+		DstIP:   netip.MustParseAddr("93.184.216.34"),
+		DstPort: 3478,
+	}
+	pc, err := p.DialUDP(md3478)
+	if err != nil {
+		t.Fatalf("DialUDP(93.184.216.34:3478) failed: %v", err)
+	}
+	defer pc.Close()
+
+	if calls := ud.UDPCalls(); len(calls) != 1 || calls[0] != "93.184.216.34:3478" {
+		t.Fatalf("unexpected DialUDP calls: %v", calls)
+	}
+
+	payload := []byte("stun-probe-3478")
+	if n, err := pc.WriteTo(payload, md3478.UDPAddr()); err != nil || n != len(payload) {
+		t.Fatalf("WriteTo(:3478) failed: n=%d err=%v", n, err)
+	}
+	_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	rn, from, err := pc.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom(:3478) failed: %v", err)
+	}
+	if !bytes.Equal(buf[:rn], payload) {
+		t.Fatalf("ReadFrom(:3478) payload = %q, want %q", buf[:rn], payload)
+	}
+	if from == nil || from.String() != "93.184.216.34:3478" {
+		t.Fatalf("ReadFrom(:3478) addr = %v, want 93.184.216.34:3478", from)
+	}
+
+	// 3. UDP :53 still redirects to local DNSUDPAddr without calling UDPDialer.
+	dnsMD := &M.Metadata{
+		Network: M.UDP,
+		SrcIP:   netip.MustParseAddr("198.18.0.1"),
+		SrcPort: 50202,
+		DstIP:   netip.MustParseAddr("198.18.0.2"),
+		DstPort: 53,
+	}
+	dnsPC, err := p.DialUDP(dnsMD)
+	if err != nil {
+		t.Fatalf("DialUDP(:53) failed: %v", err)
+	}
+	defer dnsPC.Close()
+
+	query := []byte("dns-with-block-udp443")
+	if _, err := dnsPC.WriteTo(query, dnsMD.UDPAddr()); err != nil {
+		t.Fatalf("WriteTo(:53) failed: %v", err)
+	}
+	select {
+	case got := <-dnsReceivedCh:
+		if !bytes.Equal(got, query) {
+			t.Fatalf("DNS server got %q, want %q", got, query)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for DNS query")
+	}
+	_ = dnsPC.SetReadDeadline(time.Now().Add(2 * time.Second))
+	rn, from, err = dnsPC.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom(:53) failed: %v", err)
+	}
+	if !bytes.Equal(buf[:rn], wantDNSReply) {
+		t.Fatalf("ReadFrom(:53) payload = %q, want %q", buf[:rn], wantDNSReply)
+	}
+	if from == nil || from.String() != "198.18.0.2:53" {
+		t.Fatalf("ReadFrom(:53) addr = %v, want 198.18.0.2:53", from)
+	}
+	if calls := ud.UDPCalls(); len(calls) != 1 || calls[0] != "93.184.216.34:3478" {
+		t.Fatalf("expected UDP :53 not to invoke UDPDialer, got %v", calls)
+	}
+}
+
+func TestRunner_BlockUDP443_FastRejects443WhileForwardingOtherUDPAndDNS(t *testing.T) {
+	echoAddr, stopEcho := startUDPEchoServer(t)
+	defer stopEcho()
+	echoUDPAddr, err := net.ResolveUDPAddr("udp", echoAddr)
+	if err != nil {
+		t.Fatalf("resolve echo addr: %v", err)
+	}
+
+	wantDNSReply := []byte("dns-ok-block-udp443")
+	dnsUDPAddr, dnsReceivedCh, stopDNS := startUDPDNSResponder(t, wantDNSReply)
+	defer stopDNS()
+
+	mockDev := newMockChannelDevice("tunssh-udp443", 1380)
+	ud := &mockUDPDialer{
+		mockDialer: &mockDialer{},
+		udpFn: func(ctx context.Context, address string) (net.PacketConn, error) {
+			lp, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			return &fixedTargetPacketConn{PacketConn: lp, target: echoUDPAddr}, nil
+		},
+	}
+
+	runtime.GC()
+	time.Sleep(30 * time.Millisecond)
+	baseline := runtime.NumGoroutine()
+
+	runner := newRunnerWithOpener(func(name string, mtu int, ipv4CIDR, ipv6CIDR string, enableIPv6 bool) (device.Device, int, error) {
+		return mockDev, 45, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := runner.Start(ctx, Config{
+		IfaceName:     "tunssh-udp443",
+		MTU:           1380,
+		IPv4CIDR:      DefaultIPv4CIDR,
+		IPv6CIDR:      DefaultIPv6CIDR,
+		EnableIPv6:    true,
+		BlockIPv6Data: true,
+		EnableUDP:     true,
+		BlockUDP443:   true,
+		TunnelDialer:  ud,
+		DNSUDPAddr:    dnsUDPAddr,
+	}); err != nil {
+		t.Fatalf("Runner.Start failed: %v", err)
+	}
+
+	// 1. Public IPv4 UDP :443 (QUIC) must be fast-rejected at gVisor without calling UDPDialer.DialUDP.
+	quicPkt := buildIPv4UDPPacket(
+		netip.MustParseAddr("198.18.0.1"),
+		netip.MustParseAddr("93.184.216.34"),
+		54500,
+		443,
+		[]byte("quic-initial-443"),
+	)
+	pbQUIC := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(quicPkt)})
+	mockDev.InjectInbound(header.IPv4ProtocolNumber, pbQUIC)
+	pbQUIC.DecRef()
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	if p := mockDev.ReadContext(drainCtx); p != nil {
+		p.DecRef()
+	}
+	drainCancel()
+
+	if calls := ud.UDPCalls(); len(calls) != 0 {
+		t.Fatalf("expected 0 DialUDP calls for blocked UDP :443, got %v", calls)
+	}
+
+	// 2. Non-443 public IPv4 UDP (:3478) must forward through gVisor -> UDPDialer -> echo -> gVisor.
+	wantPayload := []byte("stun-udp-roundtrip")
+	stunPkt := buildIPv4UDPPacket(
+		netip.MustParseAddr("198.18.0.1"),
+		netip.MustParseAddr("93.184.216.34"),
+		54501,
+		3478,
+		wantPayload,
+	)
+	pbSTUN := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(stunPkt)})
+	mockDev.InjectInbound(header.IPv4ProtocolNumber, pbSTUN)
+	pbSTUN.DecRef()
+
+	readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer readCancel()
+	var gotEcho bool
+	for !gotEcho {
+		outPkt := mockDev.ReadContext(readCtx)
+		if outPkt == nil {
+			t.Fatal("timed out waiting for forwarded UDP :3478 echo reply from gVisor stack")
+		}
+		b := outPkt.ToView().AsSlice()
+		outPkt.DecRef()
+		if len(b) < header.IPv4MinimumSize {
+			continue
+		}
+		ipOut := header.IPv4(b)
+		if ipOut.TransportProtocol() != header.UDPProtocolNumber {
+			continue
+		}
+		udpOut := header.UDP(ipOut.Payload())
+		if ipOut.SourceAddress() == tcpip.AddrFrom4(netip.MustParseAddr("93.184.216.34").As4()) &&
+			udpOut.SourcePort() == 3478 && udpOut.DestinationPort() == 54501 {
+			if !bytes.Equal(udpOut.Payload(), wantPayload) {
+				t.Fatalf("UDP :3478 echo payload = %q, want %q", udpOut.Payload(), wantPayload)
+			}
+			gotEcho = true
+		}
+	}
+
+	if calls := ud.UDPCalls(); len(calls) != 1 || calls[0] != "93.184.216.34:3478" {
+		t.Fatalf("expected DialUDP call to 93.184.216.34:3478, got %v", calls)
+	}
+
+	// 3. UDP :53 still redirects to local DNSUDPAddr without calling UDPDialer.
+	dnsPkt := buildIPv4UDPPacket(
+		netip.MustParseAddr("198.18.0.1"),
+		netip.MustParseAddr("198.18.0.2"),
+		54502,
+		53,
+		[]byte("dns-after-block-udp443"),
+	)
+	pbDNS := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(dnsPkt)})
+	mockDev.InjectInbound(header.IPv4ProtocolNumber, pbDNS)
+	pbDNS.DecRef()
+
+	select {
+	case got := <-dnsReceivedCh:
+		if string(got) != "dns-after-block-udp443" {
+			t.Fatalf("DNS listener got %q, want %q", got, "dns-after-block-udp443")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for UDP :53 packet")
+	}
+	if calls := ud.UDPCalls(); len(calls) != 1 || calls[0] != "93.184.216.34:3478" {
+		t.Fatalf("expected UDP :53 not to invoke UDPDialer, got %v", calls)
+	}
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stopCancel()
+	if err := runner.Stop(stopCtx); err != nil {
+		t.Fatalf("Runner.Stop failed: %v", err)
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= baseline {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > baseline {
+		buf := make([]byte, 64*1024)
+		n := runtime.Stack(buf, true)
+		t.Fatalf("goroutine leak after BlockUDP443 Stop: got %d, baseline %d\n%s", got, baseline, buf[:n])
 	}
 }

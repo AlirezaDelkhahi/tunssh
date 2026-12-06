@@ -35,6 +35,7 @@ import (
 	"github.com/AlirezaDelkhahi/tunssh/internal/sshclient"
 	"github.com/AlirezaDelkhahi/tunssh/internal/sysproxy"
 	"github.com/AlirezaDelkhahi/tunssh/internal/tun"
+	"github.com/AlirezaDelkhahi/tunssh/internal/vless"
 )
 
 type recordedEvent struct {
@@ -2498,4 +2499,873 @@ func TestAppService_HelperSingleElevationPerSessionAndCleanRollback(t *testing.T
 			t.Fatalf("expected clean recovery_state.json after incomplete rollback restore, got %+v (err=%v)", rec, err)
 		}
 	})
+}
+
+type recordingVLESSEngine struct {
+	mu           sync.Mutex
+	connectCfgs  []vless.ConnectConfig
+	connectErr   error
+	disconnCalls int
+	dialCalls    int
+	dialUDPCalls int
+	unsubCalls   int
+	snap         vless.Snapshot
+	subs         map[uint64]func(vless.Snapshot)
+	nextSubID    uint64
+	onConnect    func(ctx context.Context, cfg vless.ConnectConfig)
+	dialFn       func(ctx context.Context, network, address string) (net.Conn, error)
+}
+
+var _ vless.Engine = (*recordingVLESSEngine)(nil)
+
+func newRecordingVLESSEngine() *recordingVLESSEngine {
+	return &recordingVLESSEngine{
+		snap: vless.Snapshot{State: vless.StateDisconnected},
+		subs: make(map[uint64]func(vless.Snapshot)),
+	}
+}
+
+func (e *recordingVLESSEngine) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	e.mu.Lock()
+	e.dialCalls++
+	fn := e.dialFn
+	e.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, network, address)
+	}
+	return nil, errors.New("vless mock dial not configured")
+}
+
+func (e *recordingVLESSEngine) DialUDP(ctx context.Context, address string) (net.PacketConn, error) {
+	e.mu.Lock()
+	e.dialUDPCalls++
+	e.mu.Unlock()
+	return nil, errors.New("vless mock udp dial not configured")
+}
+
+func (e *recordingVLESSEngine) Connect(ctx context.Context, cfg vless.ConnectConfig) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.connectCfgs = append(e.connectCfgs, cfg)
+	hook := e.onConnect
+	err := e.connectErr
+	e.mu.Unlock()
+	if hook != nil {
+		hook(ctx, cfg)
+	}
+
+	e.mu.Lock()
+	if err == nil {
+		e.snap = vless.Snapshot{
+			State:       vless.StateConnected,
+			ProfileID:   cfg.ProfileID,
+			Host:        cfg.Host,
+			Port:        cfg.Port,
+			RTTMs:       42,
+			RxBytes:     128,
+			TxBytes:     64,
+			ConnectedAt: time.Now(),
+		}
+	} else {
+		mapped := vless.MapError(err)
+		e.snap = vless.Snapshot{
+			State:     vless.StateError,
+			ProfileID: cfg.ProfileID,
+			Host:      cfg.Host,
+			Port:      cfg.Port,
+			LastError: mapped,
+		}
+	}
+	snap := e.snap
+	subs := make([]func(vless.Snapshot), 0, len(e.subs))
+	for _, fn := range e.subs {
+		subs = append(subs, fn)
+	}
+	e.mu.Unlock()
+
+	for _, fn := range subs {
+		fn(snap)
+	}
+	return err
+}
+
+func (e *recordingVLESSEngine) Disconnect(context.Context) error {
+	e.mu.Lock()
+	e.disconnCalls++
+	e.snap.State = vless.StateDisconnected
+	e.snap.LastError = nil
+	e.snap.ConnectedAt = time.Time{}
+	snap := e.snap
+	subs := make([]func(vless.Snapshot), 0, len(e.subs))
+	for _, fn := range e.subs {
+		subs = append(subs, fn)
+	}
+	e.mu.Unlock()
+
+	for _, fn := range subs {
+		fn(snap)
+	}
+	return nil
+}
+
+func (e *recordingVLESSEngine) MeasureRTT(context.Context) (time.Duration, error) {
+	return 42 * time.Millisecond, nil
+}
+
+func (e *recordingVLESSEngine) Snapshot() vless.Snapshot {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.snap
+}
+
+func (e *recordingVLESSEngine) Subscribe(fn func(vless.Snapshot)) func() {
+	e.mu.Lock()
+	e.nextSubID++
+	id := e.nextSubID
+	e.subs[id] = fn
+	e.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.mu.Lock()
+			delete(e.subs, id)
+			e.unsubCalls++
+			e.mu.Unlock()
+		})
+	}
+}
+
+func (e *recordingVLESSEngine) EmitSnapshot(snap vless.Snapshot) {
+	e.mu.Lock()
+	e.snap = snap
+	subs := make([]func(vless.Snapshot), 0, len(e.subs))
+	for _, fn := range e.subs {
+		subs = append(subs, fn)
+	}
+	e.mu.Unlock()
+
+	for _, fn := range subs {
+		fn(snap)
+	}
+}
+
+func newVLESSAppHarness(
+	t *testing.T,
+	statsInterval time.Duration,
+	tunCtrl TUNSessionController,
+	resolveFn func(ctx context.Context, host string) (netip.Addr, error),
+	sshEngineOverride sshclient.Engine,
+	vlessEngineOverride vless.Engine,
+) (*appHarness, *recordingVLESSEngine) {
+	t.Helper()
+	dir := t.TempDir()
+
+	profStore, err := profile.NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	secStore := profile.NewEncryptedFileSecretStore(dir)
+	recStore, err := recovery.NewFileRecoveryStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileRecoveryStore: %v", err)
+	}
+	sysProx := newMockSysProxy()
+	var restorerOpts []recovery.RestorerOption
+	if tunCtrl != nil {
+		restorerOpts = append(restorerOpts, recovery.WithTUNRecoveryOps(tunRecoveryBridge{ctrl: tunCtrl}))
+	}
+	restorer := recovery.NewRestorer(recStore, sysProx, restorerOpts...)
+
+	var sshEng sshclient.Engine
+	if sshEngineOverride != nil {
+		sshEng = sshEngineOverride
+	} else {
+		sshEng = sshclient.NewClient()
+	}
+
+	var recVLESS *recordingVLESSEngine
+	var vlessEng vless.Engine
+	if vlessEngineOverride != nil {
+		vlessEng = vlessEngineOverride
+	} else {
+		recVLESS = newRecordingVLESSEngine()
+		vlessEng = recVLESS
+	}
+
+	emitter := &recordingEmitter{}
+	scrubber := NewSecretScrubber()
+	logBuf := NewLogBuffer(DefaultLogBufferCapacity)
+
+	h := &appHarness{
+		dir:       dir,
+		profiles:  profStore,
+		secrets:   secStore,
+		sysProxy:  sysProx,
+		recStore:  recStore,
+		restorer:  restorer,
+		emitter:   emitter,
+		scrubber:  scrubber,
+		logBuf:    logBuf,
+		stderrBuf: &bytes.Buffer{},
+	}
+
+	lw := &lockedBuffer{mu: &h.stderrMu, buf: h.stderrBuf}
+	downstream := slog.NewTextHandler(lw, &slog.HandlerOptions{Level: slog.LevelDebug})
+	handler := NewRedactingHandler(downstream, scrubber, logBuf, func(entry LogEntryDTO) {
+		emitter.Emit("tunnel:log", entry)
+	})
+	h.logger = slog.New(handler)
+
+	svc, err := NewAppService(Config{
+		Profiles:      profStore,
+		Secrets:       secStore,
+		Engine:        sshEng,
+		VLESSEngine:   vlessEng,
+		TUN:           tunCtrl,
+		ResolvePeerIP: resolveFn,
+		ProxyConfig: proxy.Config{
+			SOCKSAddr:        "127.0.0.1:0",
+			HTTPAddr:         "127.0.0.1:0",
+			HandshakeTimeout: 3 * time.Second,
+		},
+		SysProxy:      sysProx,
+		Restorer:      restorer,
+		Emitter:       emitter,
+		Scrubber:      scrubber,
+		LogBuffer:     logBuf,
+		Logger:        h.logger,
+		StatsInterval: statsInterval,
+	})
+	if err != nil {
+		t.Fatalf("NewAppService: %v", err)
+	}
+	h.svc = svc
+	t.Cleanup(func() {
+		svc.Shutdown(context.Background())
+	})
+	return h, recVLESS
+}
+
+func TestAppService_VLESSProfileCRUDScrubberAndHostKeyGuards(t *testing.T) {
+	h, _ := newVLESSAppHarness(t, time.Second, nil, nil, nil, nil)
+	ctx := context.Background()
+	h.svc.Startup(ctx)
+	if err := h.svc.UnlockVault("VaultPass!VLESS1"); err != nil {
+		t.Fatalf("UnlockVault: %v", err)
+	}
+
+	const testUUID = "11111111-2222-3333-4444-555555555555"
+	const testPubKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+	saved, err := h.svc.SaveProfile(SaveProfileRequest{
+		Name:          "VLESS-Reality",
+		Host:          "edge.example.com",
+		Port:          443,
+		Protocol:      "VLESS",
+		BypassIranLAN: true,
+		PreferredMode: string(profile.ModeProxy),
+		VLESSUUID:     "  " + testUUID + "  ",
+		VLESS: &profile.VLESSConfig{
+			Flow:        "xtls-rprx-vision",
+			Network:     "tcp",
+			Security:    "reality",
+			SNI:         "www.google.com",
+			Fingerprint: "chrome",
+			PublicKey:   testPubKey,
+			ShortID:     "abcd",
+			EnableUDP:   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveProfile VLESS: %v", err)
+	}
+	if saved.Protocol != string(profile.ProtocolVLESS) {
+		t.Fatalf("saved.Protocol = %q, want %q", saved.Protocol, profile.ProtocolVLESS)
+	}
+	if !saved.HasSecret || saved.HasKeyPassphrase {
+		t.Fatalf("unexpected secret flags: %+v", saved)
+	}
+	if saved.VLESS == nil || saved.VLESS.SNI != "www.google.com" || !saved.VLESS.EnableUDP {
+		t.Fatalf("unexpected saved VLESS config: %+v", saved.VLESS)
+	}
+
+	viewJSON, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatalf("json.Marshal(saved): %v", err)
+	}
+	if strings.Contains(string(viewJSON), testUUID) {
+		t.Fatalf("ProfileView JSON exposed VLESSUUID: %s", string(viewJSON))
+	}
+
+	list, err := h.svc.ListProfiles()
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListProfiles = %+v, err=%v", list, err)
+	}
+	if list[0].Protocol != string(profile.ProtocolVLESS) || !list[0].HasSecret {
+		t.Fatalf("unexpected listed profile: %+v", list[0])
+	}
+
+	// Verify VLESS UUID is registered in SecretScrubber and redacted from logs.
+	h.logger.Info("testing vless secret scrub", "secret", testUUID)
+	if strings.Contains(h.svc.ExportRedactedLogs(), testUUID) {
+		t.Fatalf("ExportRedactedLogs leaked VLESSUUID")
+	}
+
+	// Verify KeepExistingSecrets retains VLESSUUID when editing metadata.
+	updated, err := h.svc.SaveProfile(SaveProfileRequest{
+		ID:                  saved.ID,
+		Name:                "VLESS-Reality-Edited",
+		Host:                "edge2.example.com",
+		Port:                8443,
+		BypassIranLAN:       false,
+		PreferredMode:       string(profile.ModeTUN),
+		KeepExistingSecrets: true,
+		VLESS: &profile.VLESSConfig{
+			Flow:        "xtls-rprx-vision",
+			Network:     "tcp",
+			Security:    "reality",
+			SNI:         "www.cloudflare.com",
+			Fingerprint: "firefox",
+			PublicKey:   testPubKey,
+			ShortID:     "1234",
+			EnableUDP:   false,
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveProfile KeepExistingSecrets: %v", err)
+	}
+	if updated.Protocol != string(profile.ProtocolVLESS) || !updated.HasSecret || updated.Name != "VLESS-Reality-Edited" {
+		t.Fatalf("unexpected updated ProfileView: %+v", updated)
+	}
+	sec, err := h.secrets.Get(ctx, saved.ID)
+	if err != nil || sec.VLESSUUID != testUUID {
+		t.Fatalf("expected retained VLESSUUID %q, got %q (err=%v)", testUUID, sec.VLESSUUID, err)
+	}
+
+	// Reject protocol switching, unknown protocol, nil VLESS config, empty UUID, and SSH host-key ops.
+	if _, err := h.svc.SaveProfile(SaveProfileRequest{
+		ID:                  saved.ID,
+		Name:                "SwitchToSSH",
+		Host:                "edge2.example.com",
+		Port:                22,
+		Protocol:            "ssh",
+		Username:            "root",
+		AuthType:            string(profile.AuthPassword),
+		Password:            "pw",
+		KeepExistingSecrets: false,
+	}); !errors.Is(err, profile.ErrInvalidProfile) {
+		t.Fatalf("expected ErrInvalidProfile when switching VLESS -> SSH, got %v", err)
+	}
+	if _, err := h.svc.SaveProfile(SaveProfileRequest{
+		Name:     "UnknownProto",
+		Host:     "edge.example.com",
+		Port:     443,
+		Protocol: "wireguard",
+	}); !errors.Is(err, profile.ErrInvalidProfile) {
+		t.Fatalf("expected ErrInvalidProfile on unknown protocol, got %v", err)
+	}
+	if _, err := h.svc.SaveProfile(SaveProfileRequest{
+		Name:      "NilVLESS",
+		Host:      "edge.example.com",
+		Port:      443,
+		Protocol:  "vless",
+		VLESSUUID: testUUID,
+	}); !errors.Is(err, profile.ErrInvalidProfile) {
+		t.Fatalf("expected ErrInvalidProfile on nil VLESS config, got %v", err)
+	}
+	if _, err := h.svc.SaveProfile(SaveProfileRequest{
+		Name:      "EmptyUUID",
+		Host:      "edge.example.com",
+		Port:      443,
+		Protocol:  "vless",
+		VLESSUUID: "   ",
+		VLESS:     &profile.VLESSConfig{Network: "tcp", Security: "none"},
+	}); !errors.Is(err, profile.ErrInvalidProfile) {
+		t.Fatalf("expected ErrInvalidProfile on empty VLESSUUID, got %v", err)
+	}
+	if _, err := h.svc.SaveProfile(SaveProfileRequest{
+		Name:      "MalformedUUID",
+		Host:      "edge.example.com",
+		Port:      443,
+		Protocol:  "vless",
+		VLESSUUID: "not-a-valid-uuid",
+		VLESS:     &profile.VLESSConfig{Network: "tcp", Security: "none"},
+	}); !errors.Is(err, profile.ErrInvalidProfile) {
+		t.Fatalf("expected ErrInvalidProfile on malformed VLESSUUID, got %v", err)
+	}
+	if _, err := h.svc.ClearHostKey(saved.ID); !errors.Is(err, profile.ErrInvalidProfile) {
+		t.Fatalf("ClearHostKey on VLESS = %v, want ErrInvalidProfile", err)
+	}
+	if err := h.svc.TrustHostKeyAndConnect(saved.ID, "ssh-ed25519", "SHA256:abc"); !errors.Is(err, profile.ErrInvalidProfile) {
+		t.Fatalf("TrustHostKeyAndConnect on VLESS = %v, want ErrInvalidProfile", err)
+	}
+}
+
+func TestAppService_VLESSShareLinkAndParseURI(t *testing.T) {
+	h, _ := newVLESSAppHarness(t, time.Second, nil, nil, nil, nil)
+	ctx := context.Background()
+	h.svc.Startup(ctx)
+	if err := h.svc.UnlockVault("VaultPass!VLESS2"); err != nil {
+		t.Fatalf("UnlockVault: %v", err)
+	}
+
+	const testUUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	const pubKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	rawURI, err := vless.FormatURI("MyVLESSNode", "vless.example.com", 443, testUUID, profile.VLESSConfig{
+		Flow:        "xtls-rprx-vision",
+		Encryption:  "none",
+		Network:     "tcp",
+		Security:    "reality",
+		SNI:         "www.microsoft.com",
+		Fingerprint: "chrome",
+		PublicKey:   pubKey,
+		ShortID:     "cafe",
+		EnableUDP:   true,
+	})
+	if err != nil {
+		t.Fatalf("vless.FormatURI: %v", err)
+	}
+
+	parsed, err := h.svc.ParseVLESSURI(rawURI)
+	if err != nil {
+		t.Fatalf("ParseVLESSURI: %v", err)
+	}
+	if parsed.Name != "MyVLESSNode" || parsed.Host != "vless.example.com" || parsed.Port != 443 || parsed.VLESSUUID != testUUID {
+		t.Fatalf("unexpected ParseVLESSURI result: %+v", parsed)
+	}
+	if parsed.VLESS.SNI != "www.microsoft.com" || parsed.VLESS.Security != "reality" {
+		t.Fatalf("unexpected ParseVLESSURI config: %+v", parsed.VLESS)
+	}
+
+	meta, err := h.svc.InspectShareLink(rawURI)
+	if err != nil {
+		t.Fatalf("InspectShareLink VLESS: %v", err)
+	}
+	if meta.Protocol != string(profile.ProtocolVLESS) || meta.Mode != crypto.ModePlain || meta.Version != 1 ||
+		meta.Name != "MyVLESSNode" || meta.Host != "vless.example.com" || meta.Port != 443 {
+		t.Fatalf("unexpected InspectShareLink VLESS DTO: %+v", meta)
+	}
+
+	// Reject plaintext vless:// import unless allowPlain=true.
+	if _, err := h.svc.ImportShareLink(rawURI, "", false); !errors.Is(err, crypto.ErrInvalidShareLink) {
+		t.Fatalf("ImportShareLink(allowPlain=false) = %v, want ErrInvalidShareLink", err)
+	}
+
+	imported, err := h.svc.ImportShareLink(rawURI, "", true)
+	if err != nil {
+		t.Fatalf("ImportShareLink(allowPlain=true): %v", err)
+	}
+	if imported.Protocol != string(profile.ProtocolVLESS) || !imported.HasSecret || !imported.BypassIranLAN || imported.PreferredMode != string(profile.ModeProxy) {
+		t.Fatalf("unexpected imported VLESS ProfileView: %+v", imported)
+	}
+	if strings.Contains(h.svc.ExportRedactedLogs(), testUUID) {
+		t.Fatalf("logs leaked VLESSUUID during ImportShareLink")
+	}
+	sec, err := h.secrets.Get(ctx, imported.ID)
+	if err != nil || sec.VLESSUUID != testUUID {
+		t.Fatalf("stored secret VLESSUUID = %q, want %q (err=%v)", sec.VLESSUUID, testUUID, err)
+	}
+
+	// Export requires unsafePlain=true for VLESS.
+	if _, err := h.svc.ExportShareLink(imported.ID, "ignored", false); !errors.Is(err, profile.ErrInvalidProfile) {
+		t.Fatalf("ExportShareLink(unsafePlain=false) on VLESS = %v, want ErrInvalidProfile", err)
+	}
+	exported, err := h.svc.ExportShareLink(imported.ID, "", true)
+	if err != nil {
+		t.Fatalf("ExportShareLink(unsafePlain=true) on VLESS: %v", err)
+	}
+	roundTrip, err := vless.ParseURI(exported)
+	if err != nil {
+		t.Fatalf("ParseURI(exported): %v", err)
+	}
+	if roundTrip.UUID != testUUID || roundTrip.Host != "vless.example.com" || roundTrip.Port != 443 || roundTrip.Name != "MyVLESSNode" {
+		t.Fatalf("round-trip mismatch: %+v", roundTrip)
+	}
+
+	// Verify SSH InspectShareLink still populates Protocol="ssh".
+	sshLink, err := crypto.EncodeEncryptedShareLink(crypto.SharePayload{
+		Name:     "SSHNode",
+		Host:     "ssh.example.com",
+		Port:     22,
+		User:     "root",
+		AuthType: string(profile.AuthPassword),
+		Secret:   "secret-pw",
+	}, "Pass123!")
+	if err != nil {
+		t.Fatalf("EncodeEncryptedShareLink: %v", err)
+	}
+	sshMeta, err := h.svc.InspectShareLink(sshLink)
+	if err != nil {
+		t.Fatalf("InspectShareLink SSH: %v", err)
+	}
+	if sshMeta.Protocol != string(profile.ProtocolSSH) || sshMeta.Mode != crypto.ModeEncrypted {
+		t.Fatalf("unexpected SSH InspectShareLink DTO: %+v", sshMeta)
+	}
+}
+
+func TestAppService_VLESSConnectProxyAndTUN(t *testing.T) {
+	t.Run("Proxy mode dials through vlessEngine and emits telemetry", func(t *testing.T) {
+		echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen echo: %v", err)
+		}
+		defer echoLn.Close()
+		go func() {
+			for {
+				c, acceptErr := echoLn.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					_, _ = io.Copy(conn, conn)
+				}(c)
+			}
+		}()
+
+		vlessEng := newRecordingVLESSEngine()
+		vlessEng.dialFn = func(ctx context.Context, network, address string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, echoLn.Addr().String())
+		}
+
+		h, _ := newVLESSAppHarness(t, 20*time.Millisecond, nil, nil, nil, vlessEng)
+		ctx := context.Background()
+		h.svc.Startup(ctx)
+		if err := h.svc.UnlockVault("VaultPass!VLESSProxy"); err != nil {
+			t.Fatalf("UnlockVault: %v", err)
+		}
+
+		const testUUID = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+		prof, err := h.svc.SaveProfile(SaveProfileRequest{
+			Name:          "VLESS-Proxy",
+			Host:          "vless.proxy.test",
+			Port:          443,
+			Protocol:      "vless",
+			BypassIranLAN: true,
+			PreferredMode: string(profile.ModeProxy),
+			VLESSUUID:     testUUID,
+			VLESS: &profile.VLESSConfig{
+				Network:   "ws",
+				Security:  "tls",
+				SNI:       "cdn.example.com",
+				Path:      "/ws",
+				EnableUDP: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("SaveProfile: %v", err)
+		}
+
+		if err := h.svc.Connect(prof.ID, string(profile.ModeProxy)); err != nil {
+			t.Fatalf("Connect proxy: %v", err)
+		}
+
+		vlessEng.mu.Lock()
+		cfgs := append([]vless.ConnectConfig(nil), vlessEng.connectCfgs...)
+		vlessEng.mu.Unlock()
+		if len(cfgs) != 1 || cfgs[0].UUID != testUUID || cfgs[0].Host != "vless.proxy.test" || cfgs[0].VLESS.Path != "/ws" {
+			t.Fatalf("unexpected vless.ConnectConfig: %+v", cfgs)
+		}
+
+		boot, err := h.svc.GetBootstrapState()
+		if err != nil {
+			t.Fatalf("GetBootstrapState: %v", err)
+		}
+		if boot.Status.State != string(vless.StateConnected) || boot.Status.ProfileID != prof.ID || boot.Status.Mode != string(profile.ModeProxy) {
+			t.Fatalf("unexpected bootstrap status: %+v", boot.Status)
+		}
+
+		// Traffic through local SOCKS5 proxy must traverse vlessEng.DialContext.
+		got := socks5RoundTripDomain(t, fmt.Sprintf("127.0.0.1:%d", boot.Status.SOCKSPort), "example.com", 80, []byte("ping-vless"))
+		if string(got) != "ping-vless" {
+			t.Fatalf("SOCKS5 echo = %q, want ping-vless", got)
+		}
+		vlessEng.mu.Lock()
+		dials := vlessEng.dialCalls
+		vlessEng.mu.Unlock()
+		if dials == 0 {
+			t.Fatalf("expected proxy to dial through vlessEngine")
+		}
+
+		// Wait for statsLoop to emit tunnel:stats from vlessEng.
+		deadline := time.Now().Add(2 * time.Second)
+		for h.emitter.Count("tunnel:stats") == 0 && time.Now().Before(deadline) {
+			time.Sleep(15 * time.Millisecond)
+		}
+		statsEvents := h.emitter.EventsNamed("tunnel:stats")
+		if len(statsEvents) == 0 {
+			t.Fatalf("expected tunnel:stats events while VLESS connected")
+		}
+		lastStats := statsEvents[len(statsEvents)-1].data.(TunnelStatusDTO)
+		if lastStats.RTTMs != 42 || lastStats.ProfileID != prof.ID {
+			t.Fatalf("unexpected VLESS tunnel:stats DTO: %+v", lastStats)
+		}
+
+		if err := h.svc.Disconnect(); err != nil {
+			t.Fatalf("Disconnect: %v", err)
+		}
+		vlessEng.mu.Lock()
+		disconn := vlessEng.disconnCalls
+		vlessEng.mu.Unlock()
+		if disconn != 1 {
+			t.Fatalf("expected vlessEngine.Disconnect called once, got %d", disconn)
+		}
+	})
+
+	t.Run("Full TUN mode propagates DialHost, DialControl, EnableUDP, and vlessEngine dialer", func(t *testing.T) {
+		tunCtrl := newMockTUNSessionController()
+		tunCtrl.caps.RequiresElevation = false
+		tunCtrl.prepareSnap.OrigIfaceName = "eth0"
+		tunCtrl.prepareSnap.OrigIfaceIndex = 3
+
+		var capturedDialer sshclient.TunnelDialer
+		tunCtrl.onStart = func(_ context.Context, _ TUNStartRequest, dialer sshclient.TunnelDialer) {
+			capturedDialer = dialer
+		}
+
+		resolveFn := func(_ context.Context, host string) (netip.Addr, error) {
+			if host != "cdn.vless.test" {
+				return netip.Addr{}, fmt.Errorf("unexpected host %q", host)
+			}
+			return netip.MustParseAddr("198.51.100.42"), nil
+		}
+
+		h, vlessEng := newVLESSAppHarness(t, 25*time.Millisecond, tunCtrl, resolveFn, nil, nil)
+		ctx := context.Background()
+		h.svc.Startup(ctx)
+		if err := h.svc.UnlockVault("VaultPass!VLESSTUN"); err != nil {
+			t.Fatalf("UnlockVault: %v", err)
+		}
+
+		const testUUID = "cccccccc-dddd-4eee-8fff-000000000000"
+		prof, err := h.svc.SaveProfile(SaveProfileRequest{
+			Name:          "VLESS-TUN",
+			Host:          "cdn.vless.test",
+			Port:          443,
+			Protocol:      "vless",
+			BypassIranLAN: true,
+			PreferredMode: string(profile.ModeTUN),
+			VLESSUUID:     testUUID,
+			VLESS: &profile.VLESSConfig{
+				Network:   "grpc",
+				Security:  "tls",
+				SNI:       "cdn.vless.test",
+				EnableUDP: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("SaveProfile: %v", err)
+		}
+
+		if err := h.svc.Connect(prof.ID, string(profile.ModeTUN)); err != nil {
+			t.Fatalf("Connect TUN: %v", err)
+		}
+
+		vlessEng.mu.Lock()
+		cfgs := append([]vless.ConnectConfig(nil), vlessEng.connectCfgs...)
+		vlessEng.mu.Unlock()
+		if len(cfgs) != 1 {
+			t.Fatalf("expected 1 vless Connect call, got %d", len(cfgs))
+		}
+		if cfgs[0].DialHost != "198.51.100.42" {
+			t.Fatalf("DialHost = %q, want 198.51.100.42", cfgs[0].DialHost)
+		}
+		if cfgs[0].DialControl == nil {
+			t.Fatalf("expected non-nil DialControl when RequiresElevation=false")
+		}
+
+		tunCtrl.mu.Lock()
+		startReqs := append([]TUNStartRequest(nil), tunCtrl.startReqs...)
+		tunCtrl.mu.Unlock()
+		if len(startReqs) != 1 {
+			t.Fatalf("expected 1 StartTUN call, got %d", len(startReqs))
+		}
+		if !startReqs[0].EnableUDP || !startReqs[0].EnableIPv6 || !startReqs[0].BypassIranLAN || startReqs[0].BlockUDP443 {
+			t.Fatalf("unexpected TUNStartRequest flags: %+v", startReqs[0])
+		}
+		if startReqs[0].Snapshot.VPSPeerIP != "198.51.100.42" {
+			t.Fatalf("Snapshot.VPSPeerIP = %q, want 198.51.100.42", startReqs[0].Snapshot.VPSPeerIP)
+		}
+		if capturedDialer != vlessEng {
+			t.Fatalf("StartTUN dialer was not vlessEngine")
+		}
+
+		if err := h.svc.Disconnect(); err != nil {
+			t.Fatalf("Disconnect: %v", err)
+		}
+		tunCtrl.mu.Lock()
+		stopCalls := tunCtrl.stopCalls
+		tunCtrl.mu.Unlock()
+		if stopCalls != 1 {
+			t.Fatalf("expected TUN Stop=1, got %d", stopCalls)
+		}
+	})
+
+	t.Run("Full TUN mode sets BlockUDP443=true for VLESS xtls-rprx-vision", func(t *testing.T) {
+		tunCtrl := newMockTUNSessionController()
+		tunCtrl.caps.RequiresElevation = false
+		tunCtrl.prepareSnap.OrigIfaceName = "eth0"
+		tunCtrl.prepareSnap.OrigIfaceIndex = 3
+
+		resolveFn := func(_ context.Context, host string) (netip.Addr, error) {
+			return netip.MustParseAddr("198.51.100.43"), nil
+		}
+
+		h, _ := newVLESSAppHarness(t, 25*time.Millisecond, tunCtrl, resolveFn, nil, nil)
+		ctx := context.Background()
+		h.svc.Startup(ctx)
+		if err := h.svc.UnlockVault("VaultPass!VisionTUN"); err != nil {
+			t.Fatalf("UnlockVault: %v", err)
+		}
+
+		const testUUID = "dddddddd-eeee-4fff-8000-111111111111"
+		prof, err := h.svc.SaveProfile(SaveProfileRequest{
+			Name:          "VLESS-Vision-TUN",
+			Host:          "vision.vless.test",
+			Port:          443,
+			Protocol:      "vless",
+			BypassIranLAN: true,
+			PreferredMode: string(profile.ModeTUN),
+			VLESSUUID:     testUUID,
+			VLESS: &profile.VLESSConfig{
+				Network:   "tcp",
+				Security:  "tls",
+				SNI:       "vision.vless.test",
+				Flow:      "xtls-rprx-vision",
+				EnableUDP: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("SaveProfile: %v", err)
+		}
+
+		if err := h.svc.Connect(prof.ID, string(profile.ModeTUN)); err != nil {
+			t.Fatalf("Connect TUN: %v", err)
+		}
+
+		tunCtrl.mu.Lock()
+		startReqs := append([]TUNStartRequest(nil), tunCtrl.startReqs...)
+		tunCtrl.mu.Unlock()
+		if len(startReqs) != 1 {
+			t.Fatalf("expected 1 StartTUN call, got %d", len(startReqs))
+		}
+		if !startReqs[0].BlockUDP443 || !startReqs[0].EnableUDP {
+			t.Fatalf("expected BlockUDP443=true and EnableUDP=true for xtls-rprx-vision, got %+v", startReqs[0])
+		}
+
+		if err := h.svc.Disconnect(); err != nil {
+			t.Fatalf("Disconnect: %v", err)
+		}
+	})
+}
+
+func TestAppService_ProtocolSwitchingAndSnapshotIsolation(t *testing.T) {
+	sshEng := &recordingSSHEngine{
+		snap: sshclient.EngineSnapshot{State: sshclient.StateDisconnected},
+	}
+	vlessEng := newRecordingVLESSEngine()
+	h, _ := newVLESSAppHarness(t, time.Second, nil, nil, sshEng, vlessEng)
+	ctx := context.Background()
+	h.svc.Startup(ctx)
+	if err := h.svc.UnlockVault("VaultPass!Switch"); err != nil {
+		t.Fatalf("UnlockVault: %v", err)
+	}
+
+	sshProf, err := h.svc.SaveProfile(SaveProfileRequest{
+		Name:          "SSH-Node",
+		Host:          "ssh.switch.test",
+		Port:          22,
+		Protocol:      "ssh",
+		Username:      "root",
+		AuthType:      string(profile.AuthPassword),
+		Password:      "ssh-secret",
+		PreferredMode: string(profile.ModeProxy),
+	})
+	if err != nil {
+		t.Fatalf("SaveProfile SSH: %v", err)
+	}
+	vlessProf, err := h.svc.SaveProfile(SaveProfileRequest{
+		Name:          "VLESS-Node",
+		Host:          "vless.switch.test",
+		Port:          443,
+		Protocol:      "vless",
+		VLESSUUID:     "dddddddd-eeee-4fff-8000-111111111111",
+		VLESS:         &profile.VLESSConfig{Network: "tcp", Security: "none"},
+		PreferredMode: string(profile.ModeProxy),
+	})
+	if err != nil {
+		t.Fatalf("SaveProfile VLESS: %v", err)
+	}
+
+	// 1. Connect VLESS and verify stale SSH snapshot does NOT clobber VLESS status.
+	if err := h.svc.Connect(vlessProf.ID, string(profile.ModeProxy)); err != nil {
+		t.Fatalf("Connect VLESS: %v", err)
+	}
+	h.emitter.Reset()
+	sshEng.EmitSnapshot(sshclient.EngineSnapshot{
+		State:     sshclient.StateError,
+		ProfileID: sshProf.ID,
+		LastError: &sshclient.MappedError{Code: "ERR_STALE_SSH", Message: "stale ssh error"},
+	})
+	for _, ev := range h.emitter.EventsNamed("tunnel:status") {
+		st := ev.data.(TunnelStatusDTO)
+		if st.State == string(sshclient.StateError) {
+			t.Fatalf("stale SSH snapshot clobbered active VLESS status: %+v", st)
+		}
+	}
+	if boot, err := h.svc.GetBootstrapState(); err != nil || boot.Status.State != string(vless.StateConnected) {
+		t.Fatalf("expected active VLESS connected state preserved, got %+v (err=%v)", boot.Status, err)
+	}
+
+	// 2. Switch directly VLESS -> SSH and verify vlessEngine.Disconnect was called, and stale VLESS snapshots are ignored.
+	if err := h.svc.Connect(sshProf.ID, string(profile.ModeProxy)); err != nil {
+		t.Fatalf("Connect SSH switch: %v", err)
+	}
+	vlessEng.mu.Lock()
+	vlessDisconn := vlessEng.disconnCalls
+	vlessEng.mu.Unlock()
+	if vlessDisconn != 1 {
+		t.Fatalf("expected vlessEngine.Disconnect called once on VLESS->SSH switch, got %d", vlessDisconn)
+	}
+
+	h.emitter.Reset()
+	vlessEng.EmitSnapshot(vless.Snapshot{
+		State:     vless.StateError,
+		ProfileID: vlessProf.ID,
+		LastError: &vless.MappedError{Code: "ERR_STALE_VLESS", Message: "stale vless error"},
+	})
+	for _, ev := range h.emitter.EventsNamed("tunnel:status") {
+		st := ev.data.(TunnelStatusDTO)
+		if st.State == string(vless.StateError) {
+			t.Fatalf("stale VLESS snapshot clobbered active SSH status: %+v", st)
+		}
+	}
+	if boot, err := h.svc.GetBootstrapState(); err != nil || boot.Status.State != string(sshclient.StateConnected) {
+		t.Fatalf("expected active SSH connected state preserved, got %+v (err=%v)", boot.Status, err)
+	}
+
+	// 3. Switch directly SSH -> VLESS and verify sshEngine.Disconnect was called.
+	if err := h.svc.Connect(vlessProf.ID, string(profile.ModeProxy)); err != nil {
+		t.Fatalf("Connect VLESS switch back: %v", err)
+	}
+	sshEng.mu.Lock()
+	sshDisconn := sshEng.disconnCalls
+	sshEng.mu.Unlock()
+	if sshDisconn != 1 {
+		t.Fatalf("expected sshEngine.Disconnect called once on SSH->VLESS switch, got %d", sshDisconn)
+	}
+
+	if err := h.svc.Disconnect(); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	h.svc.Shutdown(ctx)
+	vlessEng.mu.Lock()
+	unsubs := vlessEng.unsubCalls
+	vlessEng.mu.Unlock()
+	if unsubs == 0 {
+		t.Fatalf("expected vlessEngine subscription unsubscribed on Shutdown")
+	}
 }

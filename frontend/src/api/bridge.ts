@@ -1,3 +1,32 @@
+export type TunnelProtocol = "ssh" | "vless";
+
+export interface VLESSConfig {
+  flow?: string; // "" | "xtls-rprx-vision"
+  encryption?: string; // "" | "none"
+  network: "tcp" | "ws" | "grpc" | "httpupgrade" | "xhttp";
+  security: "reality" | "tls" | "none";
+  sni?: string;
+  fingerprint?: string;
+  public_key?: string;
+  short_id?: string;
+  spider_x?: string;
+  alpn?: string[];
+  host?: string;
+  path?: string;
+  service_name?: string;
+  mode?: string;
+  allow_insecure?: boolean;
+  enable_udp: boolean;
+}
+
+export interface ParsedVLESSDTO {
+  name: string;
+  host: string;
+  port: number;
+  vless_uuid: string;
+  vless: VLESSConfig;
+}
+
 export interface HostKeyPinDTO {
   algorithm: string;
   sha256: string;
@@ -8,9 +37,11 @@ export interface ProfileView {
   name: string;
   host: string;
   port: number;
+  protocol: TunnelProtocol;
   username: string;
   auth_type: "password" | "key";
   pinned_host_key?: HostKeyPinDTO | null;
+  vless?: VLESSConfig | null;
   bypass_iran_lan: boolean;
   preferred_mode: "proxy" | "tun";
   has_secret: boolean;
@@ -24,6 +55,7 @@ export interface SaveProfileRequest {
   name: string;
   host: string;
   port: number;
+  protocol?: TunnelProtocol;
   username: string;
   auth_type: "password" | "key";
   bypass_iran_lan: boolean;
@@ -31,6 +63,8 @@ export interface SaveProfileRequest {
   password?: string;
   private_key?: string;
   key_passphrase?: string;
+  vless_uuid?: string;
+  vless?: VLESSConfig | null;
   keep_existing_secrets: boolean;
 }
 
@@ -110,6 +144,10 @@ export interface ShareInspectDTO {
   version: number;
   mode: "enc" | "plain";
   has_host_key: boolean;
+  protocol?: TunnelProtocol;
+  name?: string;
+  host?: string;
+  port?: number;
 }
 
 export interface BootstrapStateDTO {
@@ -158,6 +196,7 @@ export interface AppServiceBindings {
   ExportRedactedLogs(): Promise<string>;
   PickPrivateKeyFile(): Promise<string>;
   GetEnvSnippet(): Promise<string>;
+  ParseVLESSURI(uri: string): Promise<ParsedVLESSDTO>;
 }
 
 export interface WailsEventMap {
@@ -230,6 +269,160 @@ function emitPreviewEvent<K extends WailsEventName>(
   }
 }
 
+function parsePreviewVLESSURI(raw: string): ParsedVLESSDTO {
+  const trimmed = raw.trim();
+  if (!trimmed.toLowerCase().startsWith("vless://")) {
+    throw new Error("Invalid VLESS link: must start with vless://");
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(`https://${trimmed.slice("vless://".length)}`);
+  } catch {
+    throw new Error("Invalid VLESS link URL syntax.");
+  }
+
+  const uuid = decodeURIComponent(parsedUrl.username || "").trim();
+  if (!uuid) {
+    throw new Error("VLESS URI is missing UUID.");
+  }
+  const host = parsedUrl.hostname.trim();
+  if (!host) {
+    throw new Error("VLESS URI is missing host.");
+  }
+  const portNum = parsedUrl.port ? Number.parseInt(parsedUrl.port, 10) : 443;
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new Error("VLESS URI has an invalid port.");
+  }
+
+  const params = parsedUrl.searchParams;
+  const rawNet = (params.get("type") || params.get("network") || "tcp")
+    .trim()
+    .toLowerCase();
+  const normalizedNet = rawNet === "raw" ? "tcp" : rawNet;
+  if (
+    normalizedNet !== "tcp" &&
+    normalizedNet !== "ws" &&
+    normalizedNet !== "grpc" &&
+    normalizedNet !== "httpupgrade" &&
+    normalizedNet !== "xhttp"
+  ) {
+    throw new Error(`Unsupported VLESS transport "${normalizedNet}".`);
+  }
+
+  const rawSec = (params.get("security") || "none").trim().toLowerCase();
+  if (rawSec !== "reality" && rawSec !== "tls" && rawSec !== "none") {
+    throw new Error(`Unsupported VLESS security "${rawSec}".`);
+  }
+  if (
+    rawSec === "reality" &&
+    normalizedNet !== "tcp" &&
+    normalizedNet !== "grpc" &&
+    normalizedNet !== "xhttp"
+  ) {
+    throw new Error(
+      `VLESS Reality does not support "${normalizedNet}" transport.`,
+    );
+  }
+
+  const sni = (params.get("sni") || "").trim();
+  const pbk = (params.get("pbk") || "").trim();
+  if (rawSec === "reality") {
+    if (!sni) {
+      throw new Error("VLESS Reality URI is missing sni parameter.");
+    }
+    if (!pbk) {
+      throw new Error("VLESS Reality URI is missing pbk (public key) parameter.");
+    }
+  }
+
+  const alpnRaw = (params.get("alpn") || "").trim();
+  const alpn = alpnRaw
+    ? alpnRaw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : undefined;
+
+  const allowInsecureParam = (params.get("allowInsecure") || "").trim().toLowerCase();
+  const udpParam = (params.get("udp") || "").trim().toLowerCase();
+  const rawHash = parsedUrl.hash ? parsedUrl.hash.slice(1) : "";
+  const decodedName = rawHash ? decodeURIComponent(rawHash).trim() : "";
+
+  return {
+    name: decodedName || `${host}:${portNum}`,
+    host,
+    port: portNum,
+    vless_uuid: uuid,
+    vless: {
+      flow: (params.get("flow") || "").trim(),
+      encryption: (params.get("encryption") || "none").trim().toLowerCase(),
+      network: normalizedNet,
+      security: rawSec,
+      sni,
+      fingerprint: (params.get("fp") || "").trim().toLowerCase(),
+      public_key: pbk,
+      short_id: (params.get("sid") || "").trim().toLowerCase(),
+      spider_x: (params.get("spx") || "").trim(),
+      alpn,
+      host: (params.get("host") || "").trim(),
+      path: (params.get("path") || "").trim(),
+      service_name: (params.get("serviceName") || "").trim(),
+      mode: (params.get("mode") || "").trim(),
+      allow_insecure:
+        allowInsecureParam === "1" || allowInsecureParam === "true",
+      enable_udp: udpParam !== "0" && udpParam !== "false",
+    },
+  };
+}
+
+function encodePreviewVLESSURI(prof: ProfileView, uuid: string): string {
+  const v = prof.vless;
+  const params = new URLSearchParams();
+  params.set("encryption", v?.encryption || "none");
+  params.set("security", v?.security || "none");
+  params.set("type", v?.network || "tcp");
+  if (v?.flow) {
+    params.set("flow", v.flow);
+  }
+  if (v?.sni) {
+    params.set("sni", v.sni);
+  }
+  if (v?.fingerprint) {
+    params.set("fp", v.fingerprint);
+  }
+  if (v?.public_key) {
+    params.set("pbk", v.public_key);
+  }
+  if (v?.short_id) {
+    params.set("sid", v.short_id);
+  }
+  if (v?.spider_x) {
+    params.set("spx", v.spider_x);
+  }
+  if (v?.alpn && v.alpn.length > 0) {
+    params.set("alpn", v.alpn.join(","));
+  }
+  if (v?.host) {
+    params.set("host", v.host);
+  }
+  if (v?.path) {
+    params.set("path", v.path);
+  }
+  if (v?.service_name) {
+    params.set("serviceName", v.service_name);
+  }
+  if (v?.mode) {
+    params.set("mode", v.mode);
+  }
+  if (v?.allow_insecure) {
+    params.set("allowInsecure", "1");
+  }
+  const hostPart = prof.host.includes(":") ? `[${prof.host}]` : prof.host;
+  const frag = prof.name ? `#${encodeURIComponent(prof.name)}` : "";
+  return `vless://${encodeURIComponent(uuid)}@${hostPart}:${prof.port}?${params.toString()}${frag}`;
+}
+
 function createPreviewAppService(): AppServiceBindings {
   const nowIso = () => new Date().toISOString();
   let profiles: ProfileView[] = [
@@ -238,11 +431,41 @@ function createPreviewAppService(): AppServiceBindings {
       name: "DE-443 (Preview)",
       host: "vps.example.com",
       port: 443,
+      protocol: "ssh",
       username: "tunnel",
       auth_type: "password",
       pinned_host_key: {
         algorithm: "ssh-ed25519",
         sha256: "SHA256:PreviewFingerprintExampleOnly000000000000",
+      },
+      vless: null,
+      bypass_iran_lan: true,
+      preferred_mode: "proxy",
+      has_secret: true,
+      has_key_passphrase: false,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    },
+    {
+      id: "preview-vless-reality",
+      name: "NL-Reality (Preview)",
+      host: "edge.example.net",
+      port: 443,
+      protocol: "vless",
+      username: "",
+      auth_type: "password",
+      pinned_host_key: null,
+      vless: {
+        flow: "xtls-rprx-vision",
+        encryption: "none",
+        network: "tcp",
+        security: "reality",
+        sni: "www.google.com",
+        fingerprint: "chrome",
+        public_key: "PreviewRealityPublicKeyExample0000000000000",
+        short_id: "01ab",
+        spider_x: "/",
+        enable_udp: true,
       },
       bypass_iran_lan: true,
       preferred_mode: "proxy",
@@ -289,6 +512,9 @@ function createPreviewAppService(): AppServiceBindings {
   ];
 
   let statsTimer: number | null = null;
+  const previewVlessUuids = new Map<string, string>([
+    ["preview-vless-reality", "550e8400-e29b-41d4-a716-446655440000"],
+  ]);
 
   const stopTimer = () => {
     if (statsTimer !== null) {
@@ -341,21 +567,33 @@ function createPreviewAppService(): AppServiceBindings {
       const now = nowIso();
       if (existingIdx >= 0) {
         const existing = profiles[existingIdx]!;
+        const protocol: TunnelProtocol = existing.protocol ?? "ssh";
+        const isVless = protocol === "vless";
+        const hasSecret = isVless
+          ? req.keep_existing_secrets
+            ? existing.has_secret
+            : Boolean(req.vless_uuid?.trim())
+          : req.keep_existing_secrets
+            ? existing.has_secret
+            : Boolean(req.password || req.private_key);
+        if (isVless && !req.keep_existing_secrets && req.vless_uuid?.trim()) {
+          previewVlessUuids.set(existing.id, req.vless_uuid.trim());
+        }
         const updated: ProfileView = {
           ...existing,
           name: req.name.trim(),
           host: req.host.trim(),
           port: req.port,
-          username: req.username.trim(),
-          auth_type: req.auth_type,
+          protocol,
+          username: isVless ? "" : req.username.trim(),
+          auth_type: isVless ? "password" : req.auth_type,
+          vless: isVless ? (req.vless ? { ...req.vless } : existing.vless ?? null) : null,
           bypass_iran_lan: req.bypass_iran_lan,
           preferred_mode: req.preferred_mode,
-          has_secret:
-            req.keep_existing_secrets
-              ? existing.has_secret
-              : Boolean(req.password || req.private_key),
-          has_key_passphrase:
-            req.keep_existing_secrets
+          has_secret: hasSecret,
+          has_key_passphrase: isVless
+            ? false
+            : req.keep_existing_secrets
               ? existing.has_key_passphrase
               : Boolean(req.key_passphrase),
           updated_at: now,
@@ -364,18 +602,28 @@ function createPreviewAppService(): AppServiceBindings {
         pushLog({ level: "INFO", message: `Saved profile "${updated.name}".` });
         return { ...updated };
       }
+      const protocol: TunnelProtocol = req.protocol === "vless" ? "vless" : "ssh";
+      const isVless = protocol === "vless";
+      const newId = `preview-${Date.now().toString(36)}`;
+      if (isVless && req.vless_uuid?.trim()) {
+        previewVlessUuids.set(newId, req.vless_uuid.trim());
+      }
       const created: ProfileView = {
-        id: `preview-${Date.now().toString(36)}`,
+        id: newId,
         name: req.name.trim(),
         host: req.host.trim(),
         port: req.port,
-        username: req.username.trim(),
-        auth_type: req.auth_type,
+        protocol,
+        username: isVless ? "" : req.username.trim(),
+        auth_type: isVless ? "password" : req.auth_type,
         pinned_host_key: null,
+        vless: isVless ? (req.vless ? { ...req.vless } : null) : null,
         bypass_iran_lan: req.bypass_iran_lan,
         preferred_mode: req.preferred_mode,
-        has_secret: Boolean(req.password || req.private_key),
-        has_key_passphrase: Boolean(req.key_passphrase),
+        has_secret: isVless
+          ? Boolean(req.vless_uuid?.trim())
+          : Boolean(req.password || req.private_key),
+        has_key_passphrase: isVless ? false : Boolean(req.key_passphrase),
         created_at: now,
         updated_at: now,
       };
@@ -437,13 +685,16 @@ function createPreviewAppService(): AppServiceBindings {
         attempt: 1,
         last_error: null,
       });
+      const isVless = (prof.protocol ?? "ssh") === "vless";
       pushLog({
         level: "INFO",
-        message: `Connecting to ${prof.host}:${prof.port} via SSH (${targetMode === "tun" ? "Full TUN + DNS" : "System Proxy"}, preview)...`,
+        message: isVless
+          ? `Connecting to ${prof.host}:${prof.port} via VLESS (${prof.vless?.security ?? "none"}/${prof.vless?.network ?? "tcp"}, ${targetMode === "tun" ? "Full TUN + DNS" : "System Proxy"}, preview)...`
+          : `Connecting to ${prof.host}:${prof.port} via SSH (${targetMode === "tun" ? "Full TUN + DNS" : "System Proxy"}, preview)...`,
       });
 
       window.setTimeout(() => {
-        if (!prof.pinned_host_key) {
+        if (!isVless && !prof.pinned_host_key) {
           setStatus({
             ...status,
             state: "disconnected",
@@ -591,6 +842,17 @@ function createPreviewAppService(): AppServiceBindings {
       if (!prof) {
         throw new Error("Profile not found");
       }
+      if ((prof.protocol ?? "ssh") === "vless") {
+        if (!unsafePlain) {
+          throw new Error(
+            "VLESS profiles export as standard unencrypted vless:// URIs; confirm plaintext export.",
+          );
+        }
+        const uuid =
+          previewVlessUuids.get(prof.id) ??
+          "550e8400-e29b-41d4-a716-446655440000";
+        return encodePreviewVLESSURI(prof, uuid);
+      }
       if (!unsafePlain && !passphrase) {
         throw new Error("Passphrase is required for encrypted share links.");
       }
@@ -628,8 +890,22 @@ function createPreviewAppService(): AppServiceBindings {
     },
     async InspectShareLink(link: string): Promise<ShareInspectDTO> {
       const trimmed = link.trim();
+      if (trimmed.toLowerCase().startsWith("vless://")) {
+        const parsed = parsePreviewVLESSURI(trimmed);
+        return {
+          version: 1,
+          mode: "plain",
+          has_host_key: false,
+          protocol: "vless",
+          name: parsed.name,
+          host: parsed.host,
+          port: parsed.port,
+        };
+      }
       if (!trimmed.startsWith("sshtun://v1/")) {
-        throw new Error("Invalid share link: must start with sshtun://v1/");
+        throw new Error(
+          "Invalid share link: must start with sshtun://v1/ or vless://",
+        );
       }
       const b64 = trimmed.slice("sshtun://v1/".length).replace(/-/g, "+").replace(/_/g, "/");
       const parsed = JSON.parse(atob(b64)) as {
@@ -645,6 +921,7 @@ function createPreviewAppService(): AppServiceBindings {
         version: parsed.v,
         mode: parsed.m,
         has_host_key: Boolean(parsed.has_host_key ?? parsed.payload?.host_key),
+        protocol: "ssh",
       };
     },
     async ImportShareLink(
@@ -652,18 +929,48 @@ function createPreviewAppService(): AppServiceBindings {
       passphrase: string,
       allowPlain: boolean,
     ): Promise<ProfileView> {
-      const meta = await this.InspectShareLink(link);
+      const trimmed = link.trim();
+      const meta = await this.InspectShareLink(trimmed);
       if (meta.mode === "plain" && !allowPlain) {
         throw new Error("Explicit confirmation required to import unencrypted link.");
       }
       if (meta.mode === "enc" && !passphrase) {
         throw new Error("Passphrase is required to decrypt share link.");
       }
+      if (meta.protocol === "vless") {
+        const parsed = parsePreviewVLESSURI(trimmed);
+        const newId = `preview-vless-${Date.now().toString(36)}`;
+        previewVlessUuids.set(newId, parsed.vless_uuid);
+        const importedVless: ProfileView = {
+          id: newId,
+          name: parsed.name,
+          host: parsed.host,
+          port: parsed.port,
+          protocol: "vless",
+          username: "",
+          auth_type: "password",
+          pinned_host_key: null,
+          vless: parsed.vless,
+          bypass_iran_lan: true,
+          preferred_mode: "proxy",
+          has_secret: true,
+          has_key_passphrase: false,
+          created_at: nowIso(),
+          updated_at: nowIso(),
+        };
+        profiles = [...profiles, importedVless];
+        pushLog({
+          level: "INFO",
+          message: `Imported VLESS profile "${importedVless.name}".`,
+        });
+        return { ...importedVless };
+      }
       const imported: ProfileView = {
         id: `preview-import-${Date.now().toString(36)}`,
         name: "Imported Profile (Preview)",
         host: "imported.example.com",
         port: 443,
+        protocol: "ssh",
         username: "tunnel",
         auth_type: "password",
         pinned_host_key: meta.has_host_key
@@ -672,6 +979,7 @@ function createPreviewAppService(): AppServiceBindings {
               sha256: "SHA256:ImportedHostKeyPreview000000000000000",
             }
           : null,
+        vless: null,
         bypass_iran_lan: true,
         preferred_mode: "proxy",
         has_secret: true,
@@ -702,6 +1010,9 @@ function createPreviewAppService(): AppServiceBindings {
     },
     async GetEnvSnippet(): Promise<string> {
       return DEFAULT_ENV_SNIPPET;
+    },
+    async ParseVLESSURI(uri: string): Promise<ParsedVLESSDTO> {
+      return parsePreviewVLESSURI(uri);
     },
   };
 }
@@ -746,6 +1057,7 @@ export const api: AppServiceBindings = {
   ExportRedactedLogs: () => getAppService().ExportRedactedLogs(),
   PickPrivateKeyFile: () => getAppService().PickPrivateKeyFile(),
   GetEnvSnippet: () => getAppService().GetEnvSnippet(),
+  ParseVLESSURI: (uri) => getAppService().ParseVLESSURI(uri),
 };
 
 export function subscribeEvent<K extends WailsEventName>(

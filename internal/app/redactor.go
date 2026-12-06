@@ -22,6 +22,7 @@ const (
 
 var (
 	shareLinkRe     = regexp.MustCompile(`sshtun://[^\s"'<>]+`)
+	vlessLinkRe     = regexp.MustCompile(`(?i)vless://[^\s"'<>]+`)
 	pemPrivateKeyRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 )
 
@@ -34,7 +35,7 @@ type LogEntryDTO struct {
 	ActionHint string `json:"action_hint,omitempty"`
 }
 
-// SecretScrubber redacts active literal secrets, sshtun:// share links, and PEM private-key blocks.
+// SecretScrubber redacts active literal secrets, sshtun:// and vless:// links, and PEM private-key blocks.
 type SecretScrubber struct {
 	writeMu  sync.Mutex
 	secrets  atomic.Pointer[[]string]
@@ -95,7 +96,7 @@ func (s *SecretScrubber) UpdateFromSecretMap(secrets ...string) {
 	s.SetSecrets(secrets)
 }
 
-// Scrub replaces any registered literal secrets, PEM private-key blocks, and sshtun:// URIs with [REDACTED].
+// Scrub replaces any registered literal secrets, PEM private-key blocks, and sshtun:// or vless:// URIs with [REDACTED].
 func (s *SecretScrubber) Scrub(input string) string {
 	if input == "" {
 		return ""
@@ -114,6 +115,7 @@ func (s *SecretScrubber) Scrub(input string) string {
 	}
 	out = pemPrivateKeyRe.ReplaceAllString(out, redactedPlaceholder)
 	out = shareLinkRe.ReplaceAllString(out, redactedPlaceholder)
+	out = vlessLinkRe.ReplaceAllString(out, redactedPlaceholder)
 	return out
 }
 
@@ -535,6 +537,8 @@ func isSensitiveKey(key string) bool {
 		"keypassphrase",
 		"share_link",
 		"sharelink",
+		"vless_uuid",
+		"vlessuuid",
 		"token":
 		return true
 	default:

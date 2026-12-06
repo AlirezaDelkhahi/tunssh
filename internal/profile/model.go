@@ -7,7 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
+)
+
+// Protocol selects the tunnel transport protocol for a profile.
+type Protocol string
+
+const (
+	// ProtocolSSH tunnels traffic over an SSH server.
+	ProtocolSSH Protocol = "ssh"
+	// ProtocolVLESS tunnels traffic over an Xray-core VLESS outbound.
+	ProtocolVLESS Protocol = "vless"
 )
 
 // AuthType selects the SSH user authentication strategy for a profile.
@@ -47,20 +58,62 @@ type HostKeyPin struct {
 	SHA256    string `json:"sha256"`
 }
 
-// Profile holds non-secret SSH tunnel metadata persisted in profiles.json.
-// Passwords, private keys, and key passphrases are never stored on Profile.
+// VLESSConfig holds non-secret Xray-core VLESS transport and security parameters.
+type VLESSConfig struct {
+	Flow          string   `json:"flow,omitempty"`
+	Encryption    string   `json:"encryption,omitempty"`
+	Network       string   `json:"network"`
+	Security      string   `json:"security"`
+	SNI           string   `json:"sni,omitempty"`
+	Fingerprint   string   `json:"fingerprint,omitempty"`
+	PublicKey     string   `json:"public_key,omitempty"`
+	ShortID       string   `json:"short_id,omitempty"`
+	SpiderX       string   `json:"spider_x,omitempty"`
+	ALPN          []string `json:"alpn,omitempty"`
+	Host          string   `json:"host,omitempty"`
+	Path          string   `json:"path,omitempty"`
+	ServiceName   string   `json:"service_name,omitempty"`
+	Mode          string   `json:"mode,omitempty"`
+	AllowInsecure bool     `json:"allow_insecure,omitempty"`
+	EnableUDP     bool     `json:"enable_udp"`
+}
+
+// Clone returns a deep copy of VLESSConfig, or nil if the receiver is nil.
+func (c *VLESSConfig) Clone() *VLESSConfig {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	if c.ALPN != nil {
+		cp.ALPN = slices.Clone(c.ALPN)
+	}
+	return &cp
+}
+
+// Profile holds non-secret tunnel metadata persisted in profiles.json.
+// Passwords, private keys, key passphrases, and VLESS UUIDs are never stored on Profile.
 type Profile struct {
-	ID            string      `json:"id"`
-	Name          string      `json:"name"`
-	Host          string      `json:"host"`
-	Port          int         `json:"port"`
-	Username      string      `json:"username"`
-	AuthType      AuthType    `json:"auth_type"`
-	PinnedHostKey *HostKeyPin `json:"pinned_host_key,omitempty"`
-	BypassIranLAN bool        `json:"bypass_iran_lan"`
-	PreferredMode TunnelMode  `json:"preferred_mode"`
-	CreatedAt     time.Time   `json:"created_at"`
-	UpdatedAt     time.Time   `json:"updated_at"`
+	ID            string       `json:"id"`
+	Name          string       `json:"name"`
+	Host          string       `json:"host"`
+	Port          int          `json:"port"`
+	Protocol      Protocol     `json:"protocol,omitempty"`
+	Username      string       `json:"username"`
+	AuthType      AuthType     `json:"auth_type"`
+	PinnedHostKey *HostKeyPin  `json:"pinned_host_key,omitempty"`
+	VLESS         *VLESSConfig `json:"vless,omitempty"`
+	BypassIranLAN bool         `json:"bypass_iran_lan"`
+	PreferredMode TunnelMode   `json:"preferred_mode"`
+	CreatedAt     time.Time    `json:"created_at"`
+	UpdatedAt     time.Time    `json:"updated_at"`
+}
+
+// EffectiveProtocol returns the profile's protocol, defaulting to ProtocolSSH for legacy profiles.
+func (p Profile) EffectiveProtocol() Protocol {
+	if p.Protocol == "" {
+		return ProtocolSSH
+	}
+	return p.Protocol
 }
 
 // Clone returns a deep copy of Profile so callers cannot mutate internal store state.
@@ -69,14 +122,18 @@ func (p Profile) Clone() Profile {
 		pin := *p.PinnedHostKey
 		p.PinnedHostKey = &pin
 	}
+	if p.VLESS != nil {
+		p.VLESS = p.VLESS.Clone()
+	}
 	return p
 }
 
-// ProfileSecrets holds sensitive SSH authentication credentials managed exclusively by SecretStore.
+// ProfileSecrets holds sensitive authentication credentials managed exclusively by SecretStore.
 type ProfileSecrets struct {
 	Password      string `json:"password,omitempty"`
 	PrivateKey    string `json:"private_key,omitempty"`
 	KeyPassphrase string `json:"key_passphrase,omitempty"`
+	VLESSUUID     string `json:"vless_uuid,omitempty"`
 }
 
 // ProfileStore persists non-secret Profile metadata.

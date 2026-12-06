@@ -450,6 +450,7 @@ func TestKeyringSecretStore(t *testing.T) {
 		Password:      "pw-123",
 		PrivateKey:    "PEM-DATA",
 		KeyPassphrase: "kp-456",
+		VLESSUUID:     "11111111-2222-4333-8444-555555555555",
 	}
 	if err := store.Put(ctx, "prof-1", want); err != nil {
 		t.Fatalf("Put error: %v", err)
@@ -460,6 +461,7 @@ func TestKeyringSecretStore(t *testing.T) {
 		"profile:prof-1:password":       want.Password,
 		"profile:prof-1:private_key":    want.PrivateKey,
 		"profile:prof-1:key_passphrase": want.KeyPassphrase,
+		"profile:prof-1:vless_uuid":     want.VLESSUUID,
 	} {
 		gotVal, err := keyring.Get("tunssh", userKey)
 		if err != nil {
@@ -478,7 +480,7 @@ func TestKeyringSecretStore(t *testing.T) {
 		t.Fatalf("Get = %+v, want %+v", got, want)
 	}
 
-	// Clearing KeyPassphrase on Put deletes that key while keeping others.
+	// Clearing KeyPassphrase and VLESSUUID on Put deletes those keys while keeping others.
 	updated := ProfileSecrets{
 		Password:   "pw-123",
 		PrivateKey: "PEM-DATA",
@@ -489,7 +491,14 @@ func TestKeyringSecretStore(t *testing.T) {
 	if _, err := keyring.Get("tunssh", "profile:prof-1:key_passphrase"); !errors.Is(err, keyring.ErrNotFound) {
 		t.Fatalf("expected cleared key_passphrase to be deleted, got err=%v", err)
 	}
+	if _, err := keyring.Get("tunssh", "profile:prof-1:vless_uuid"); !errors.Is(err, keyring.ErrNotFound) {
+		t.Fatalf("expected cleared vless_uuid to be deleted, got err=%v", err)
+	}
 
+	// Restore VLESSUUID to confirm Delete removes all 4 keys.
+	if err := store.Put(ctx, "prof-1", want); err != nil {
+		t.Fatalf("Put restore error: %v", err)
+	}
 	if err := store.Delete(ctx, "prof-1"); err != nil {
 		t.Fatalf("Delete error: %v", err)
 	}
@@ -500,6 +509,7 @@ func TestKeyringSecretStore(t *testing.T) {
 		"profile:prof-1:password",
 		"profile:prof-1:private_key",
 		"profile:prof-1:key_passphrase",
+		"profile:prof-1:vless_uuid",
 	} {
 		if _, err := keyring.Get("tunssh", userKey); !errors.Is(err, keyring.ErrNotFound) {
 			t.Fatalf("expected %q deleted, got err=%v", userKey, err)
@@ -561,5 +571,65 @@ func TestNewAutoSecretStore_KeyringAndFallback(t *testing.T) {
 	hookFallback := newAutoSecretStore(dir, func() error { return errors.New("no secret service") })
 	if hookFallback.BackendName() != "encrypted-file" {
 		t.Fatalf("hook error BackendName() = %q, want encrypted-file", hookFallback.BackendName())
+	}
+}
+
+func TestEncryptedFileSecretStore_VLESSUUIDAndLegacyCompatibility(t *testing.T) {
+	dir := t.TempDir()
+	vaultPath := filepath.Join(dir, "secrets.enc")
+
+	store := NewEncryptedFileSecretStore(dir)
+	if err := store.Unlock("vless-vault-pass"); err != nil {
+		t.Fatalf("Unlock error: %v", err)
+	}
+	ctx := context.Background()
+
+	// Legacy SSH-only secrets without vless_uuid.
+	sshSec := ProfileSecrets{Password: "ssh-pw"}
+	if err := store.Put(ctx, "ssh-1", sshSec); err != nil {
+		t.Fatalf("Put(ssh-1) error: %v", err)
+	}
+
+	// VLESS secrets with VLESSUUID.
+	vlessSec := ProfileSecrets{VLESSUUID: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}
+	if err := store.Put(ctx, "vless-1", vlessSec); err != nil {
+		t.Fatalf("Put(vless-1) error: %v", err)
+	}
+
+	_, raw := readVaultEnvelope(t, vaultPath)
+	if bytes.Contains(raw, []byte(vlessSec.VLESSUUID)) {
+		t.Fatal("secrets.enc contains plaintext VLESSUUID")
+	}
+
+	reloaded := NewEncryptedFileSecretStore(dir)
+	if err := reloaded.Unlock("vless-vault-pass"); err != nil {
+		t.Fatalf("reloaded Unlock error: %v", err)
+	}
+
+	gotSSH, err := reloaded.Get(ctx, "ssh-1")
+	if err != nil {
+		t.Fatalf("Get(ssh-1) error: %v", err)
+	}
+	if !reflect.DeepEqual(gotSSH, sshSec) || gotSSH.VLESSUUID != "" {
+		t.Fatalf("Get(ssh-1) = %+v, want %+v", gotSSH, sshSec)
+	}
+
+	gotVLESS, err := reloaded.Get(ctx, "vless-1")
+	if err != nil {
+		t.Fatalf("Get(vless-1) error: %v", err)
+	}
+	if !reflect.DeepEqual(gotVLESS, vlessSec) {
+		t.Fatalf("Get(vless-1) = %+v, want %+v", gotVLESS, vlessSec)
+	}
+
+	if err := reloaded.Delete(ctx, "vless-1"); err != nil {
+		t.Fatalf("Delete(vless-1) error: %v", err)
+	}
+	afterDel, err := reloaded.Get(ctx, "vless-1")
+	if err != nil {
+		t.Fatalf("Get(vless-1) after delete error: %v", err)
+	}
+	if afterDel != (ProfileSecrets{}) {
+		t.Fatalf("expected empty secrets after delete, got %+v", afterDel)
 	}
 }

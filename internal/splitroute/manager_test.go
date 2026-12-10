@@ -245,6 +245,10 @@ func TestIsBypassIP(t *testing.T) {
 		{name: "iran_tic_bypass_off", addr: netip.MustParseAddr("217.218.155.155"), includeIran: false, want: false},
 		{name: "iran_tic_bypass_on", addr: netip.MustParseAddr("217.218.155.155"), includeIran: true, want: true},
 		{name: "iran_mci_bypass_on", addr: netip.MustParseAddr("5.112.10.10"), includeIran: true, want: true},
+		{name: "reassigned_nl_31_56", addr: netip.MustParseAddr("31.56.222.64"), includeIran: true, want: false},
+		{name: "non_ir_de_5_78", addr: netip.MustParseAddr("5.78.1.1"), includeIran: true, want: false},
+		{name: "non_ir_us_46_101", addr: netip.MustParseAddr("46.101.1.1"), includeIran: true, want: false},
+		{name: "non_ir_de_91_98", addr: netip.MustParseAddr("91.98.1.1"), includeIran: true, want: false},
 		{name: "ipv6_public", addr: netip.MustParseAddr("2001:4860:4860::8888"), includeIran: true, want: false},
 		{name: "invalid", addr: netip.Addr{}, includeIran: true, want: false},
 	}

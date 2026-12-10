@@ -24,9 +24,12 @@ import (
 	"time"
 
 	"github.com/AlirezaDelkhahi/tunssh/internal/profile"
+	xbuf "github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	xcore "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf"
+	xtransport "github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func reserveFreeTCPPort(t *testing.T) int {
@@ -1152,7 +1155,18 @@ func TestCountingConnCloseWriteDoesNotAbortStreamingResponse(t *testing.T) {
 		}
 	})
 
-	t.Run("loopback_vless_stream_survives_CloseWrite", func(t *testing.T) {
+	t.Run("returns_ErrUnsupported_when_underlying_lacks_CloseWrite", func(t *testing.T) {
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		defer p2.Close()
+
+		cc := &countingConn{Conn: p1}
+		if err := cc.CloseWrite(); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("countingConn.CloseWrite() error = %v, want errors.ErrUnsupported", err)
+		}
+	})
+
+	t.Run("loopback_vless_stream_supports_CloseWrite_and_survives", func(t *testing.T) {
 		validUUID := "11111111-2222-4333-8444-555555555555"
 		vlessPort := startLoopbackVLESSServer(t, validUUID, false)
 		probeAddr := startLocalProbeServer(t)
@@ -1196,8 +1210,11 @@ func TestCountingConnCloseWriteDoesNotAbortStreamingResponse(t *testing.T) {
 		if !ok {
 			t.Fatal("DialContext conn does not implement CloseWrite() error")
 		}
-		if err := cw.CloseWrite(); !errors.Is(err, errors.ErrUnsupported) {
-			t.Fatalf("CloseWrite() error = %v, want errors.ErrUnsupported", err)
+		if err := cw.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite() error = %v, want nil", err)
+		}
+		if _, err := io.WriteString(conn, "after-close-write"); err == nil {
+			t.Fatal("expected Write after CloseWrite to fail")
 		}
 
 		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
@@ -1208,6 +1225,335 @@ func TestCountingConnCloseWriteDoesNotAbortStreamingResponse(t *testing.T) {
 		want := "chunk-1\nchunk-2\nchunk-3\n"
 		if string(got) != want {
 			t.Fatalf("stream response = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestVLESSStreamConnHalfCloseEOFAndResponse(t *testing.T) {
+	uplinkR, uplinkW := pipe.New()
+	downlinkR, downlinkW := pipe.New()
+
+	var canceled atomic.Bool
+	conn := newVLESSStreamConn(
+		&xtransport.Link{Reader: downlinkR, Writer: uplinkW},
+		func() { canceled.Store(true) },
+		&net.TCPAddr{IP: net.IPv4zero},
+		&net.TCPAddr{IP: net.ParseIP("93.184.216.34"), Port: 443},
+		false,
+	)
+
+	if _, err := io.WriteString(conn, "REQ\n"); err != nil {
+		t.Fatalf("conn.Write error = %v", err)
+	}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatalf("conn.CloseWrite() error = %v", err)
+	}
+	if canceled.Load() {
+		t.Fatal("CloseWrite must not cancel stream context while read side is still open")
+	}
+	if _, err := io.WriteString(conn, "MORE\n"); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("Write after CloseWrite = %v, want io.ErrClosedPipe", err)
+	}
+
+	// Remote uplink reader must receive the request followed cleanly by io.EOF.
+	uplinkReader := &xbuf.BufferedReader{Reader: uplinkR}
+	reqBytes, err := io.ReadAll(uplinkReader)
+	if err != nil {
+		t.Fatalf("uplink io.ReadAll error = %v", err)
+	}
+	if string(reqBytes) != "REQ\n" {
+		t.Fatalf("uplink got %q, want %q", reqBytes, "REQ\n")
+	}
+
+	// Remote downlink writer can still stream response chunks back to client after CloseWrite.
+	for _, part := range []string{"RESP-1\n", "RESP-2\n"} {
+		mb := xbuf.MergeBytes(nil, []byte(part))
+		if err := downlinkW.WriteMultiBuffer(mb); err != nil {
+			t.Fatalf("downlink WriteMultiBuffer(%q) error = %v", part, err)
+		}
+	}
+	_ = downlinkW.Close()
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	respBytes, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("conn io.ReadAll error = %v (partial=%q)", err, respBytes)
+	}
+	if string(respBytes) != "RESP-1\nRESP-2\n" {
+		t.Fatalf("downlink got %q, want %q", respBytes, "RESP-1\nRESP-2\n")
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close() error = %v", err)
+	}
+	if !canceled.Load() {
+		t.Fatal("expected Close() to invoke streamCancel")
+	}
+}
+
+func TestVLESSStreamConnReadAndWriteDeadlines(t *testing.T) {
+	t.Run("SetReadDeadline_unblocks_idle_Read_and_preserves_stream", func(t *testing.T) {
+		validUUID := "11111111-2222-4333-8444-555555555555"
+		vlessPort := startLoopbackVLESSServer(t, validUUID, false)
+		probeAddr := startLocalProbeServer(t)
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen delayed server: %v", err)
+		}
+		defer ln.Close()
+
+		sendCh := make(chan struct{})
+		defer func() {
+			select {
+			case <-sendCh:
+			default:
+				close(sendCh)
+			}
+		}()
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			<-sendCh
+			_, _ = io.WriteString(c, "after-timeout")
+		}()
+
+		client := NewClient()
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = client.Disconnect(ctx)
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := client.Connect(ctx, ConnectConfig{
+			ProfileID:   "read-deadline",
+			Host:        "127.0.0.1",
+			Port:        vlessPort,
+			UUID:        validUUID,
+			DialTimeout: 5 * time.Second,
+			ProbeTarget: probeAddr,
+			VLESS: profile.VLESSConfig{
+				Network:  "tcp",
+				Security: "none",
+			},
+		}); err != nil {
+			t.Fatalf("Connect error = %v", err)
+		}
+
+		conn, err := client.DialContext(ctx, "tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("DialContext error = %v", err)
+		}
+		defer conn.Close()
+
+		type readOut struct {
+			n   int
+			err error
+		}
+		readDone := make(chan readOut, 1)
+		buf := make([]byte, 64)
+		go func() {
+			n, rerr := conn.Read(buf)
+			readDone <- readOut{n: n, err: rerr}
+		}()
+
+		// Give Read a moment to block without deadline, then set a short read deadline dynamically
+		// (matching tun2socks half-close tcpWaitTimeout behavior).
+		time.Sleep(30 * time.Millisecond)
+		if err := conn.SetReadDeadline(time.Now().Add(60 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline error = %v", err)
+		}
+
+		select {
+		case out := <-readDone:
+			if !errors.Is(out.err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Read error = %v (n=%d), want os.ErrDeadlineExceeded", out.err, out.n)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("idle Read did not unblock on SetReadDeadline")
+		}
+
+		// Clear deadline, let remote send, and verify stream still delivers data cleanly.
+		if err := conn.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatalf("clear SetReadDeadline error = %v", err)
+		}
+		close(sendCh)
+
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		got, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatalf("io.ReadAll after deadline exceeded error = %v (partial=%q)", err, got)
+		}
+		if string(got) != "after-timeout" {
+			t.Fatalf("got %q, want %q", got, "after-timeout")
+		}
+	})
+
+	t.Run("SetWriteDeadline_unblocks_full_pipe_Write", func(t *testing.T) {
+		uplinkR, uplinkW := pipe.New(pipe.WithSizeLimit(1024))
+		downlinkR, downlinkW := pipe.New()
+		defer uplinkR.Interrupt()
+		defer downlinkW.Interrupt()
+
+		conn := newVLESSStreamConn(
+			&xtransport.Link{Reader: downlinkR, Writer: uplinkW},
+			nil,
+			&net.TCPAddr{IP: net.IPv4zero},
+			&net.TCPAddr{IP: net.ParseIP("93.184.216.34"), Port: 443},
+			false,
+		)
+		defer conn.Close()
+
+		chunk := bytes.Repeat([]byte("w"), 1500)
+		if _, err := conn.Write(chunk); err != nil {
+			t.Fatalf("initial Write error = %v", err)
+		}
+		if err := conn.SetWriteDeadline(time.Now().Add(60 * time.Millisecond)); err != nil {
+			t.Fatalf("SetWriteDeadline error = %v", err)
+		}
+		_, err := conn.Write(chunk)
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("blocked Write error = %v, want os.ErrDeadlineExceeded", err)
+		}
+	})
+}
+
+func TestDialContextAndDialUDPCallerCtxCancelDuringDial(t *testing.T) {
+	validUUID := "11111111-2222-4333-8444-555555555555"
+	vlessPort := startLoopbackVLESSServer(t, validUUID, false)
+	probeAddr := startLocalProbeServer(t)
+
+	client := NewClient()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = client.Disconnect(ctx)
+	})
+
+	connCtx, connCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer connCancel()
+	if err := client.Connect(connCtx, ConnectConfig{
+		ProfileID:   "caller-ctx-during-dial",
+		Host:        "127.0.0.1",
+		Port:        vlessPort,
+		UUID:        validUUID,
+		DialTimeout: 5 * time.Second,
+		ProbeTarget: probeAddr,
+		VLESS: profile.VLESSConfig{
+			Network:   "tcp",
+			Security:  "none",
+			EnableUDP: true,
+		},
+	}); err != nil {
+		t.Fatalf("Connect error = %v", err)
+	}
+
+	t.Run("DialContext_cancels_when_caller_ctx_cancels_in_flight", func(t *testing.T) {
+		started := make(chan struct{})
+		observedDone := make(chan error, 1)
+		client.dispatchFn = func(ctx context.Context, _ *xcore.Instance, _ xnet.Destination) (*xtransport.Link, error) {
+			close(started)
+			<-ctx.Done()
+			observedDone <- ctx.Err()
+			return nil, ctx.Err()
+		}
+		defer func() { client.dispatchFn = nil }()
+
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := client.DialContext(dialCtx, "tcp", "93.184.216.34:443")
+			errCh <- err
+		}()
+
+		<-started
+		dialCancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("DialContext error = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DialContext did not unblock on caller ctx cancel")
+		}
+		select {
+		case dErr := <-observedDone:
+			if !errors.Is(dErr, context.Canceled) {
+				t.Fatalf("dispatch ctx.Err() = %v, want context.Canceled", dErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("dispatchFn did not observe stream ctx cancel")
+		}
+	})
+
+	t.Run("DialUDP_times_out_when_caller_ctx_expires_in_flight", func(t *testing.T) {
+		started := make(chan struct{})
+		observedDone := make(chan error, 1)
+		client.dispatchFn = func(ctx context.Context, _ *xcore.Instance, _ xnet.Destination) (*xtransport.Link, error) {
+			close(started)
+			<-ctx.Done()
+			observedDone <- ctx.Err()
+			return nil, ctx.Err()
+		}
+		defer func() { client.dispatchFn = nil }()
+
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer dialCancel()
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := client.DialUDP(dialCtx, "1.1.1.1:53")
+			errCh <- err
+		}()
+
+		<-started
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("DialUDP error = %v, want context.DeadlineExceeded", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DialUDP did not unblock on caller ctx timeout")
+		}
+		select {
+		case dErr := <-observedDone:
+			if !errors.Is(dErr, context.Canceled) && !errors.Is(dErr, context.DeadlineExceeded) {
+				t.Fatalf("dispatch ctx.Err() = %v, want cancellation", dErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("dispatchFn did not observe stream ctx cancel")
+		}
+	})
+
+	t.Run("DialContext_cleans_up_link_if_caller_cancels_racing_with_dispatch_return", func(t *testing.T) {
+		uplinkR, uplinkW := pipe.New()
+		downlinkR, downlinkW := pipe.New()
+		defer uplinkR.Interrupt()
+		defer downlinkW.Interrupt()
+
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		client.dispatchFn = func(ctx context.Context, _ *xcore.Instance, _ xnet.Destination) (*xtransport.Link, error) {
+			dialCancel()
+			<-ctx.Done()
+			return &xtransport.Link{Reader: downlinkR, Writer: uplinkW}, nil
+		}
+		defer func() { client.dispatchFn = nil }()
+
+		_, err := client.DialContext(dialCtx, "tcp", "93.184.216.34:443")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("DialContext error = %v, want context.Canceled", err)
+		}
+		// Returned link Writer must be closed and Reader interrupted so neither side leaks.
+		if _, rErr := uplinkR.ReadMultiBuffer(); !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrClosedPipe) {
+			t.Fatalf("expected uplinkR closed/EOF after canceled DialContext, got %v", rErr)
+		}
+		if wErr := downlinkW.WriteMultiBuffer(xbuf.MergeBytes(nil, []byte("x"))); !errors.Is(wErr, io.ErrClosedPipe) {
+			t.Fatalf("expected downlinkW ErrClosedPipe after canceled DialContext, got %v", wErr)
 		}
 	})
 }

@@ -16,9 +16,14 @@ import (
 	"syscall"
 	"time"
 
+	xcommon "github.com/xtls/xray-core/common"
+	xbuf "github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	xcnc "github.com/xtls/xray-core/common/net/cnc"
 	xsession "github.com/xtls/xray-core/common/session"
 	xcore "github.com/xtls/xray-core/core"
+	xrouting "github.com/xtls/xray-core/features/routing"
+	xtransport "github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -173,6 +178,7 @@ type Client struct {
 	subscribers []subscriberEntry
 
 	probeFn     func(ctx context.Context, inst *xcore.Instance, cfg ConnectConfig) (time.Duration, error)
+	dispatchFn  func(ctx context.Context, inst *xcore.Instance, dest xnet.Destination) (*xtransport.Link, error)
 	rttInterval time.Duration
 }
 
@@ -380,7 +386,10 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 		return nil, err
 	}
 
-	var dest xnet.Destination
+	var (
+		dest  xnet.Destination
+		isUDP bool
+	)
 	switch strings.ToLower(strings.TrimSpace(network)) {
 	case "tcp", "tcp4", "tcp6":
 		dest = xnet.TCPDestination(xAddr, xnet.Port(port))
@@ -388,21 +397,33 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 		if isUDP443BlockedForSession(sess, port) {
 			return nil, ErrUDP443Blocked
 		}
+		isUDP = true
 		dest = xnet.UDPDestination(xAddr, xnet.Port(port))
 	default:
 		return nil, fmt.Errorf("vless: unsupported network %q for host %s", network, host)
 	}
 
-	conn, err := xcore.Dial(sess.ctx, sess.instance, dest)
+	link, streamCancel, err := c.dispatchForSession(ctx, sess, dest)
 	if err != nil {
-		if c.active.Load() != sess || sess.closed.Load() {
-			return nil, ErrNotConnected
-		}
 		return nil, err
 	}
 
+	var localAddr, remoteAddr net.Addr
+	ip := net.ParseIP(host)
+	if ip == nil {
+		ip = net.IPv4zero
+	}
+	if isUDP {
+		localAddr = &net.UDPAddr{IP: net.IPv4zero, Port: 0}
+		remoteAddr = &net.UDPAddr{IP: ip, Port: port}
+	} else {
+		localAddr = &net.TCPAddr{IP: net.IPv4zero, Port: 0}
+		remoteAddr = &net.TCPAddr{IP: ip, Port: port}
+	}
+
+	streamConn := newVLESSStreamConn(link, streamCancel, localAddr, remoteAddr, isUDP)
 	return &countingConn{
-		Conn: conn,
+		Conn: streamConn,
 		rx:   &c.rxBytes,
 		tx:   &c.txBytes,
 	}, nil
@@ -430,13 +451,16 @@ func (c *Client) DialUDP(ctx context.Context, address string) (net.PacketConn, e
 	}
 
 	dest := xnet.UDPDestination(xAddr, xnet.Port(port))
-	conn, err := xcore.Dial(sess.ctx, sess.instance, dest)
+	link, streamCancel, err := c.dispatchForSession(ctx, sess, dest)
 	if err != nil {
-		if c.active.Load() != sess || sess.closed.Load() {
-			return nil, ErrNotConnected
-		}
 		return nil, err
 	}
+
+	conn := xcnc.NewConnection(
+		xcnc.ConnectionInputMulti(link.Writer),
+		xcnc.ConnectionOutputMultiUDP(link.Reader),
+		xcnc.ConnectionOnClose(cancelCloser(streamCancel)),
+	)
 
 	var remoteAddr net.Addr
 	if ip := net.ParseIP(host); ip != nil {
@@ -633,6 +657,70 @@ func (t *outboundErrTracker) Load() error {
 	return t.err
 }
 
+func (c *Client) dispatchLink(ctx context.Context, inst *xcore.Instance, dest xnet.Destination) (*xtransport.Link, error) {
+	if c.dispatchFn != nil {
+		return c.dispatchFn(ctx, inst, dest)
+	}
+	return defaultDispatchLink(ctx, inst, dest)
+}
+
+func defaultDispatchLink(ctx context.Context, inst *xcore.Instance, dest xnet.Destination) (*xtransport.Link, error) {
+	if inst == nil {
+		return nil, ErrNotConnected
+	}
+	if xcore.FromContext(ctx) != inst {
+		ctx = context.WithValue(ctx, xcore.XrayKey(1), inst)
+	}
+	d := inst.GetFeature(xrouting.DispatcherType())
+	if d == nil {
+		return nil, errors.New("vless: routing.Dispatcher is not registered in Xray core")
+	}
+	return d.(xrouting.Dispatcher).Dispatch(ctx, dest)
+}
+
+func (c *Client) dispatchForSession(ctx context.Context, sess *vlessSession, dest xnet.Destination) (*xtransport.Link, context.CancelFunc, error) {
+	streamCtx, streamCancel := context.WithCancel(sess.ctx)
+	stopCallerWatch := context.AfterFunc(ctx, streamCancel)
+
+	link, err := c.dispatchLink(streamCtx, sess.instance, dest)
+	stopped := stopCallerWatch()
+	if err != nil {
+		streamCancel()
+		if c.active.Load() != sess || sess.closed.Load() {
+			return nil, nil, ErrNotConnected
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, ctxErr
+		}
+		return nil, nil, err
+	}
+	if !stopped || ctx.Err() != nil {
+		streamCancel()
+		_ = xcommon.Close(link.Writer)
+		xcommon.Interrupt(link.Reader)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, ctxErr
+		}
+		return nil, nil, context.Canceled
+	}
+	if c.active.Load() != sess || sess.closed.Load() {
+		streamCancel()
+		_ = xcommon.Close(link.Writer)
+		xcommon.Interrupt(link.Reader)
+		return nil, nil, ErrNotConnected
+	}
+	return link, streamCancel, nil
+}
+
+type cancelCloser func()
+
+func (f cancelCloser) Close() error {
+	if f != nil {
+		f()
+	}
+	return nil
+}
+
 func defaultProbe(ctx context.Context, inst *xcore.Instance, cfg ConnectConfig) (time.Duration, error) {
 	host, port, httpHost, path, err := resolveProbeTarget(cfg)
 	if err != nil {
@@ -648,13 +736,22 @@ func defaultProbe(ctx context.Context, inst *xcore.Instance, cfg ConnectConfig) 
 
 	dest := xnet.TCPDestination(xAddr, xnet.Port(port))
 	start := time.Now()
-	conn, err := xcore.Dial(dialCtx, inst, dest)
+	probeCtx, probeCancel := context.WithCancel(dialCtx)
+	link, err := defaultDispatchLink(probeCtx, inst, dest)
 	if err != nil {
+		probeCancel()
 		if tracked := tracker.Load(); tracked != nil {
 			return 0, tracked
 		}
 		return 0, err
 	}
+	conn := newVLESSStreamConn(
+		link,
+		probeCancel,
+		&net.TCPAddr{IP: net.IPv4zero, Port: 0},
+		&net.TCPAddr{IP: net.IPv4zero, Port: port},
+		false,
+	)
 	defer conn.Close()
 
 	stopClose := context.AfterFunc(ctx, func() {
@@ -808,6 +905,463 @@ func (c *countingConn) CloseRead() error {
 	return nil
 }
 
+type deadlineState struct {
+	mu       sync.Mutex
+	deadline time.Time
+	notifyCh chan struct{}
+}
+
+func newDeadlineState() deadlineState {
+	return deadlineState{
+		notifyCh: make(chan struct{}),
+	}
+}
+
+func (d *deadlineState) get() (time.Time, chan struct{}) {
+	d.mu.Lock()
+	dl := d.deadline
+	ch := d.notifyCh
+	d.mu.Unlock()
+	return dl, ch
+}
+
+func (d *deadlineState) set(t time.Time) {
+	d.mu.Lock()
+	d.deadline = t
+	close(d.notifyCh)
+	d.notifyCh = make(chan struct{})
+	d.mu.Unlock()
+}
+
+type streamReadResult struct {
+	mb  xbuf.MultiBuffer
+	err error
+}
+
+type streamWriteReq struct {
+	mb   xbuf.MultiBuffer
+	done chan error
+}
+
+// vlessStreamConn wraps an Xray *transport.Link so TCP streams support real half-close
+// (CloseWrite/CloseRead) and non-blocking net.Conn deadlines matching net.TCPConn.
+type vlessStreamConn struct {
+	reader       xbuf.Reader
+	writer       xbuf.Writer
+	streamCancel context.CancelFunc
+	localAddr    net.Addr
+	remoteAddr   net.Addr
+	isUDP        bool
+
+	readCh  chan streamReadResult
+	writeCh chan streamWriteReq
+
+	closeCh        chan struct{}
+	closeOnce      sync.Once
+	readCloseCh    chan struct{}
+	readCloseOnce  sync.Once
+	writeCloseCh   chan struct{}
+	writeCloseOnce sync.Once
+	readerWG       sync.WaitGroup
+	writerWG       sync.WaitGroup
+
+	readMu  sync.Mutex
+	readBuf xbuf.MultiBuffer
+	readErr error
+
+	writeMu sync.Mutex
+
+	readDL  deadlineState
+	writeDL deadlineState
+}
+
+func newVLESSStreamConn(link *xtransport.Link, streamCancel context.CancelFunc, localAddr, remoteAddr net.Addr, isUDP bool) *vlessStreamConn {
+	c := &vlessStreamConn{
+		reader:       link.Reader,
+		writer:       link.Writer,
+		streamCancel: streamCancel,
+		localAddr:    localAddr,
+		remoteAddr:   remoteAddr,
+		isUDP:        isUDP,
+		readCh:       make(chan streamReadResult, 1),
+		writeCh:      make(chan streamWriteReq),
+		closeCh:      make(chan struct{}),
+		readCloseCh:  make(chan struct{}),
+		writeCloseCh: make(chan struct{}),
+		readDL:       newDeadlineState(),
+		writeDL:      newDeadlineState(),
+	}
+	c.readerWG.Add(1)
+	go c.readLoop()
+	c.writerWG.Add(1)
+	go c.writeLoop()
+	return c
+}
+
+func (c *vlessStreamConn) readLoop() {
+	defer c.readerWG.Done()
+	defer close(c.readCh)
+
+	for {
+		mb, err := c.reader.ReadMultiBuffer()
+		if !mb.IsEmpty() {
+			select {
+			case c.readCh <- streamReadResult{mb: mb}:
+			case <-c.readCloseCh:
+				xbuf.ReleaseMulti(mb)
+				return
+			}
+		}
+		if err != nil {
+			select {
+			case c.readCh <- streamReadResult{err: err}:
+			case <-c.readCloseCh:
+			}
+			return
+		}
+	}
+}
+
+func (c *vlessStreamConn) writeLoop() {
+	defer c.writerWG.Done()
+
+	for {
+		select {
+		case <-c.writeCloseCh:
+			return
+		case req := <-c.writeCh:
+			select {
+			case <-c.writeCloseCh:
+				xbuf.ReleaseMulti(req.mb)
+				req.done <- io.ErrClosedPipe
+				return
+			default:
+			}
+			err := c.writer.WriteMultiBuffer(req.mb)
+			req.done <- err
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (c *vlessStreamConn) splitReadBuf(p []byte) int {
+	var n int
+	if c.isUDP {
+		c.readBuf, n = xbuf.SplitFirstBytes(c.readBuf, p)
+	} else {
+		c.readBuf, n = xbuf.SplitBytes(c.readBuf, p)
+	}
+	return n
+}
+
+func (c *vlessStreamConn) Read(p []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+
+	select {
+	case <-c.closeCh:
+		return 0, net.ErrClosed
+	case <-c.readCloseCh:
+		return 0, io.EOF
+	default:
+	}
+
+	dl, _ := c.readDL.get()
+	if !dl.IsZero() && !dl.After(time.Now()) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if !c.readBuf.IsEmpty() {
+		return c.splitReadBuf(p), nil
+	}
+	if c.readErr != nil {
+		return 0, c.readErr
+	}
+
+	for {
+		select {
+		case <-c.closeCh:
+			return 0, net.ErrClosed
+		case <-c.readCloseCh:
+			return 0, io.EOF
+		default:
+		}
+
+		dl, notify := c.readDL.get()
+		var (
+			res streamReadResult
+			ok  bool
+		)
+		if !dl.IsZero() {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			timer := time.NewTimer(rem)
+			select {
+			case <-c.closeCh:
+				timer.Stop()
+				return 0, net.ErrClosed
+			case <-c.readCloseCh:
+				timer.Stop()
+				return 0, io.EOF
+			case res, ok = <-c.readCh:
+				timer.Stop()
+			case <-notify:
+				timer.Stop()
+				continue
+			case <-timer.C:
+				return 0, os.ErrDeadlineExceeded
+			}
+		} else {
+			select {
+			case <-c.closeCh:
+				return 0, net.ErrClosed
+			case <-c.readCloseCh:
+				return 0, io.EOF
+			case res, ok = <-c.readCh:
+			case <-notify:
+				continue
+			}
+		}
+
+		if !ok {
+			select {
+			case <-c.closeCh:
+				return 0, net.ErrClosed
+			default:
+				return 0, io.EOF
+			}
+		}
+		if !res.mb.IsEmpty() {
+			c.readBuf = res.mb
+			return c.splitReadBuf(p), nil
+		}
+		if res.err != nil {
+			c.readErr = res.err
+			return 0, res.err
+		}
+	}
+}
+
+func (c *vlessStreamConn) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	select {
+	case <-c.closeCh:
+		return 0, net.ErrClosed
+	case <-c.writeCloseCh:
+		return 0, io.ErrClosedPipe
+	default:
+	}
+
+	dl, _ := c.writeDL.get()
+	if !dl.IsZero() && !dl.After(time.Now()) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	mb := make(xbuf.MultiBuffer, 0, len(p)/xbuf.Size+1)
+	mb = xbuf.MergeBytes(mb, p)
+	req := streamWriteReq{
+		mb:   mb,
+		done: make(chan error, 1),
+	}
+
+	// Phase 1: hand off MultiBuffer to writeLoop.
+	enqueued := false
+	for !enqueued {
+		select {
+		case <-c.closeCh:
+			xbuf.ReleaseMulti(mb)
+			return 0, net.ErrClosed
+		case <-c.writeCloseCh:
+			xbuf.ReleaseMulti(mb)
+			return 0, io.ErrClosedPipe
+		default:
+		}
+
+		dl, notify := c.writeDL.get()
+		if !dl.IsZero() {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				xbuf.ReleaseMulti(mb)
+				return 0, os.ErrDeadlineExceeded
+			}
+			timer := time.NewTimer(rem)
+			select {
+			case <-c.closeCh:
+				timer.Stop()
+				xbuf.ReleaseMulti(mb)
+				return 0, net.ErrClosed
+			case <-c.writeCloseCh:
+				timer.Stop()
+				xbuf.ReleaseMulti(mb)
+				return 0, io.ErrClosedPipe
+			case c.writeCh <- req:
+				timer.Stop()
+				enqueued = true
+			case <-notify:
+				timer.Stop()
+				continue
+			case <-timer.C:
+				xbuf.ReleaseMulti(mb)
+				return 0, os.ErrDeadlineExceeded
+			}
+		} else {
+			select {
+			case <-c.closeCh:
+				xbuf.ReleaseMulti(mb)
+				return 0, net.ErrClosed
+			case <-c.writeCloseCh:
+				xbuf.ReleaseMulti(mb)
+				return 0, io.ErrClosedPipe
+			case c.writeCh <- req:
+				enqueued = true
+			case <-notify:
+				continue
+			}
+		}
+	}
+
+	// Phase 2: wait for writeLoop completion (pipe now owns mb).
+	for {
+		select {
+		case <-c.closeCh:
+			return 0, net.ErrClosed
+		case <-c.writeCloseCh:
+			return 0, io.ErrClosedPipe
+		default:
+		}
+
+		dl, notify := c.writeDL.get()
+		if !dl.IsZero() {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			timer := time.NewTimer(rem)
+			select {
+			case <-c.closeCh:
+				timer.Stop()
+				return 0, net.ErrClosed
+			case <-c.writeCloseCh:
+				timer.Stop()
+				return 0, io.ErrClosedPipe
+			case err := <-req.done:
+				timer.Stop()
+				if err != nil {
+					return 0, err
+				}
+				return len(p), nil
+			case <-notify:
+				timer.Stop()
+				continue
+			case <-timer.C:
+				return 0, os.ErrDeadlineExceeded
+			}
+		} else {
+			select {
+			case <-c.closeCh:
+				return 0, net.ErrClosed
+			case <-c.writeCloseCh:
+				return 0, io.ErrClosedPipe
+			case err := <-req.done:
+				if err != nil {
+					return 0, err
+				}
+				return len(p), nil
+			case <-notify:
+				continue
+			}
+		}
+	}
+}
+
+func (c *vlessStreamConn) CloseWrite() error {
+	select {
+	case <-c.closeCh:
+		return net.ErrClosed
+	default:
+	}
+	var err error
+	c.writeCloseOnce.Do(func() {
+		close(c.writeCloseCh)
+		err = xcommon.Close(c.writer)
+	})
+	return err
+}
+
+func (c *vlessStreamConn) CloseRead() error {
+	select {
+	case <-c.closeCh:
+		return net.ErrClosed
+	default:
+	}
+	c.readCloseOnce.Do(func() {
+		close(c.readCloseCh)
+		xcommon.Interrupt(c.reader)
+	})
+	return nil
+}
+
+func (c *vlessStreamConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.closeCh)
+		c.writeCloseOnce.Do(func() {
+			close(c.writeCloseCh)
+		})
+		c.readCloseOnce.Do(func() {
+			close(c.readCloseCh)
+		})
+		_ = xcommon.Close(c.writer)
+		xcommon.Interrupt(c.reader)
+		if c.streamCancel != nil {
+			c.streamCancel()
+		}
+		c.readerWG.Wait()
+		c.writerWG.Wait()
+
+		c.readMu.Lock()
+		for res := range c.readCh {
+			if !res.mb.IsEmpty() {
+				xbuf.ReleaseMulti(res.mb)
+			}
+		}
+		if !c.readBuf.IsEmpty() {
+			c.readBuf = xbuf.ReleaseMulti(c.readBuf)
+		}
+		c.readMu.Unlock()
+	})
+	return nil
+}
+
+func (c *vlessStreamConn) LocalAddr() net.Addr  { return c.localAddr }
+func (c *vlessStreamConn) RemoteAddr() net.Addr { return c.remoteAddr }
+
+func (c *vlessStreamConn) SetDeadline(t time.Time) error {
+	c.readDL.set(t)
+	c.writeDL.set(t)
+	return nil
+}
+
+func (c *vlessStreamConn) SetReadDeadline(t time.Time) error {
+	c.readDL.set(t)
+	return nil
+}
+
+func (c *vlessStreamConn) SetWriteDeadline(t time.Time) error {
+	c.writeDL.set(t)
+	return nil
+}
+
 type udpReadResult struct {
 	data []byte
 	err  error
@@ -825,24 +1379,21 @@ type vlessPacketConn struct {
 	closeOnce sync.Once
 	readerWG  sync.WaitGroup
 
-	mu            sync.Mutex
-	readDeadline  time.Time
-	readNotifyCh  chan struct{}
-	writeDeadline time.Time
-	writeNotifyCh chan struct{}
+	readDL  deadlineState
+	writeDL deadlineState
 }
 
 func newVLESSPacketConn(conn net.Conn, remoteAddr, localAddr net.Addr, rx, tx *atomic.Uint64) *vlessPacketConn {
 	pc := &vlessPacketConn{
-		conn:          conn,
-		remoteAddr:    remoteAddr,
-		localAddr:     localAddr,
-		rx:            rx,
-		tx:            tx,
-		readCh:        make(chan udpReadResult, 32),
-		closeCh:       make(chan struct{}),
-		readNotifyCh:  make(chan struct{}),
-		writeNotifyCh: make(chan struct{}),
+		conn:       conn,
+		remoteAddr: remoteAddr,
+		localAddr:  localAddr,
+		rx:         rx,
+		tx:         tx,
+		readCh:     make(chan udpReadResult, 32),
+		closeCh:    make(chan struct{}),
+		readDL:     newDeadlineState(),
+		writeDL:    newDeadlineState(),
 	}
 	pc.readerWG.Add(1)
 	go pc.readLoop()
@@ -883,10 +1434,7 @@ func (c *vlessPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		default:
 		}
 
-		c.mu.Lock()
-		dl := c.readDeadline
-		notify := c.readNotifyCh
-		c.mu.Unlock()
+		dl, notify := c.readDL.get()
 
 		if !dl.IsZero() {
 			rem := time.Until(dl)
@@ -949,9 +1497,7 @@ func (c *vlessPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	default:
 	}
 
-	c.mu.Lock()
-	initialDL := c.writeDeadline
-	c.mu.Unlock()
+	initialDL, _ := c.writeDL.get()
 	if !initialDL.IsZero() && !initialDL.After(time.Now()) {
 		return 0, os.ErrDeadlineExceeded
 	}
@@ -971,10 +1517,7 @@ func (c *vlessPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	}()
 
 	for {
-		c.mu.Lock()
-		dl := c.writeDeadline
-		notify := c.writeNotifyCh
-		c.mu.Unlock()
+		dl, notify := c.writeDL.get()
 
 		if !dl.IsZero() {
 			rem := time.Until(dl)
@@ -1029,19 +1572,11 @@ func (c *vlessPacketConn) SetDeadline(t time.Time) error {
 }
 
 func (c *vlessPacketConn) SetReadDeadline(t time.Time) error {
-	c.mu.Lock()
-	c.readDeadline = t
-	close(c.readNotifyCh)
-	c.readNotifyCh = make(chan struct{})
-	c.mu.Unlock()
+	c.readDL.set(t)
 	return nil
 }
 
 func (c *vlessPacketConn) SetWriteDeadline(t time.Time) error {
-	c.mu.Lock()
-	c.writeDeadline = t
-	close(c.writeNotifyCh)
-	c.writeNotifyCh = make(chan struct{})
-	c.mu.Unlock()
+	c.writeDL.set(t)
 	return nil
 }

@@ -45,7 +45,7 @@ export function ModeRoutingCard({
   onToggleBypass,
   onEnablePersistentTUNAccess,
 }: ModeRoutingCardProps) {
-  const [envExpanded, setEnvExpanded] = useState(!proxyCaps.auto_supported);
+  const [envExpanded, setEnvExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -85,8 +85,21 @@ export function ModeRoutingCard({
         : "Route all OS traffic through TUN directly (no elevation needed)";
 
   return (
-    <section className="card routing-card" aria-label="Mode and routing controls">
-      <div className="segmented-wrap">
+    <section className="controls-grid" aria-label="Mode and routing controls">
+      <div className="card ctrl-card">
+        <div className="ctrl-card__head">
+          <span className="ctrl-card__label">Tunnel Mode</span>
+          {mode === "tun" ? (
+            <code className="ctrl-card__spec" dir="ltr">
+              {tunIface} · DNS {tunDNS}
+            </code>
+          ) : (
+            <code className="ctrl-card__spec" dir="ltr">
+              SOCKS5 :10808 · HTTP :10809
+            </code>
+          )}
+        </div>
+
         <div
           className={`segmented ${isTunnelActive ? "is-locked" : ""}`}
           role="radiogroup"
@@ -115,8 +128,9 @@ export function ModeRoutingCard({
                 : "Use local SOCKS5/HTTP system proxy without admin privileges"
             }
           >
-            <span>System Proxy (No Admin)</span>
+            <span>System Proxy</span>
           </button>
+
           <button
             type="button"
             role="radio"
@@ -133,10 +147,10 @@ export function ModeRoutingCard({
           >
             <span className="segmented__tun-label">
               {!tunEnabled && <ShieldCheckIcon size={13} />}
-              <span>Full TUN (All Apps)</span>
+              <span>Full TUN + DNS</span>
             </span>
             {!tunEnabled ? (
-              <span className="m2-pill">Milestone 2</span>
+              <span className="m2-pill">M2</span>
             ) : tunCaps.requires_elevation ? (
               <span
                 className="tun-cap-badge tun-cap-badge--elevated"
@@ -161,141 +175,111 @@ export function ModeRoutingCard({
           </button>
         </div>
 
-        {isTunnelActive && (
+        {isTunnelActive ? (
           <p className="mode-locked-hint" role="note">
-            <LockIcon size={11} />
+            <LockIcon size={12} />
             <span>Disconnect before switching tunnel mode</span>
           </p>
+        ) : mode === "tun" ? (
+          <div className="ctrl-card__foot">
+            <span className="ctrl-card__subnote" dir="ltr">
+              {tunIPv4}/15 · DNS-over-TCP :53
+              {tunCaps.supported === false ? " (unavailable on host)" : ""}
+            </span>
+            {tunCaps.can_enable_persistent_cap && !tunCaps.has_persistent_cap && (
+              <button
+                type="button"
+                className="btn btn--xs btn--surface"
+                onClick={onEnablePersistentTUNAccess}
+                disabled={persistentCapBusy}
+                title="Grant one-time CAP_NET_ADMIN access via pkexec"
+              >
+                <ShieldIcon size={12} />
+                <span>
+                  {persistentCapBusy ? "Enabling..." : "Enable Persistent TUN"}
+                </span>
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="env-bar">
+            <div className="env-bar__header">
+              <button
+                type="button"
+                className="env-bar__toggle"
+                onClick={() => setEnvExpanded((v) => !v)}
+                aria-expanded={envExpanded}
+                aria-controls="cli-env-snippet-panel"
+              >
+                <TerminalIcon size={13} />
+                <span>Shell Proxy Snippet</span>
+                {!proxyCaps.auto_supported && (
+                  <span className="env-tag">manual-env</span>
+                )}
+                {envExpanded ? (
+                  <ChevronUpIcon size={13} />
+                ) : (
+                  <ChevronDownIcon size={13} />
+                )}
+              </button>
+
+              <button
+                type="button"
+                className={`copy-pill ${copied ? "is-copied" : ""}`}
+                onClick={handleCopyEnv}
+                aria-label="Copy shell proxy environment variables"
+              >
+                {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                <span>{copied ? "Copied" : "Copy"}</span>
+              </button>
+            </div>
+
+            {envExpanded && (
+              <div id="cli-env-snippet-panel" className="env-bar__body">
+                <pre className="env-bar__code" dir="ltr">
+                  <code>{envSnippet}</code>
+                </pre>
+              </div>
+            )}
+          </div>
         )}
       </div>
 
-      <div className="routing-row">
-        <div className="routing-row__info">
-          <span id="bypass-iran-label" className="routing-row__title">
-            Bypass Iran (.ir) &amp; LAN
-          </span>
-          <span className="routing-row__desc">
-            Direct route for <code dir="ltr">*.ir</code> and local{" "}
-            <code dir="ltr">RFC1918</code> subnets
-          </span>
-        </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={bypassChecked}
-          aria-labelledby="bypass-iran-label"
-          className={`switch ${bypassChecked ? "is-checked" : ""}`}
-          disabled={!activeProfile || bypassBusy}
-          onClick={() => onToggleBypass(!bypassChecked)}
-        >
-          <span className="switch__thumb" />
-        </button>
-      </div>
-
-      {mode === "proxy" ? (
-        <div className="env-bar">
-          <div className="env-bar__header">
-            <button
-              type="button"
-              className="env-bar__toggle"
-              onClick={() => setEnvExpanded((v) => !v)}
-              aria-expanded={envExpanded}
-              aria-controls="cli-env-snippet-panel"
-            >
-              <TerminalIcon size={13} />
-              <span>CLI / Tiling WM Env</span>
-              {!proxyCaps.auto_supported && (
-                <span className="env-tag" title={`Detected environment: ${proxyCaps.desktop_env}`}>
-                  manual-env
-                </span>
-              )}
-              {envExpanded ? (
-                <ChevronUpIcon size={13} />
-              ) : (
-                <ChevronDownIcon size={13} />
-              )}
-            </button>
-
-            <button
-              type="button"
-              className={`copy-pill ${copied ? "is-copied" : ""}`}
-              onClick={handleCopyEnv}
-              aria-label="Copy shell proxy environment variables"
-            >
-              {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-              <span>{copied ? "Copied" : "Copy"}</span>
-            </button>
-          </div>
-
-          {envExpanded && (
-            <div id="cli-env-snippet-panel" className="env-bar__body">
-              {!proxyCaps.auto_supported && (
-                <p className="env-bar__note">
-                  Desktop auto-proxy unavailable ({proxyCaps.desktop_env || "manual-env"}). Export
-                  in your shell or app launcher:
-                </p>
-              )}
-              <pre className="env-bar__code" dir="ltr">
-                <code>{envSnippet}</code>
-              </pre>
-            </div>
-          )}
-        </div>
-      ) : (
-        <div className="tun-bar" role="region" aria-label="Full TUN adapter settings">
-          <div className="tun-bar__header">
-            <span className="tun-bar__summary">
-              <ShieldCheckIcon size={13} className="tun-bar__icon" />
-              <code className="tun-bar__spec" dir="ltr">
-                {tunIface} • {tunIPv4}/15 • DNS {tunDNS}
-              </code>
+      <div className="card ctrl-card ctrl-card--between">
+        <div className="routing-row">
+          <div className="routing-row__info">
+            <span id="bypass-iran-label" className="routing-row__title">
+              Bypass Iran &amp; LAN
             </span>
-            {tunCaps.has_persistent_cap && (
-              <span
-                className="tun-cap-badge tun-cap-badge--direct"
-                title={
-                  tunCaps.requires_elevation
-                    ? "Persistent capability enabled — takes effect on next launch"
-                    : "Persistent TUN capability active"
-                }
-              >
-                <CheckIcon size={10} />
-                <span>Persistent</span>
-              </span>
-            )}
+            <span className="routing-row__desc">
+              Direct domestic routes (<code dir="ltr">*.ir</code>) &amp;{" "}
+              <code dir="ltr">RFC1918</code> subnets
+            </span>
           </div>
-
-          <p className="tun-bar__note">
-            Encrypted DNS-over-TCP (<code dir="ltr">:53</code>) &amp; IPv6 leak protection
-            {tunCaps.supported === false
-              ? " — TUN device unavailable on this host."
-              : "."}
-          </p>
-
-          {tunCaps.has_persistent_cap && tunCaps.requires_elevation && (
-            <p className="tun-bar__subnote">
-              Persistent TUN access is configured and takes effect on next launch.
-            </p>
-          )}
-
-          {tunCaps.can_enable_persistent_cap && !tunCaps.has_persistent_cap && (
-            <button
-              type="button"
-              className="btn btn--xs btn--surface tun-bar__action"
-              onClick={onEnablePersistentTUNAccess}
-              disabled={persistentCapBusy}
-              title="Grant one-time CAP_NET_ADMIN access via pkexec so Full TUN works without future prompts"
-            >
-              <ShieldIcon size={12} />
-              <span>
-                {persistentCapBusy
-                  ? "Enabling Persistent Access..."
-                  : "Enable One-Time Persistent TUN Access"}
-              </span>
-            </button>
-          )}
+          <button
+            type="button"
+            role="switch"
+            aria-checked={bypassChecked}
+            aria-labelledby="bypass-iran-label"
+            className={`switch ${bypassChecked ? "is-checked" : ""}`}
+            disabled={!activeProfile || bypassBusy}
+            onClick={() => onToggleBypass(!bypassChecked)}
+          >
+            <span className="switch__thumb" />
+          </button>
         </div>
-      )}
+
+        <div className="ctrl-card__meta">
+          <span>
+            {mode === "tun"
+              ? `Persistent TUN: ${tunCaps.has_persistent_cap ? "Enabled" : tunCaps.requires_elevation ? "On-demand" : "Direct"}`
+              : `Auto-Proxy: ${proxyCaps.auto_supported ? "Active" : "Manual env"}`}
+          </span>
+          <span className={bypassChecked ? "is-ok" : "is-muted"}>
+            {bypassChecked ? "Bypass Active" : "All Traffic Tunnelled"}
+          </span>
+        </div>
+      </div>
     </section>
   );
 }

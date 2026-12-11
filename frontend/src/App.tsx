@@ -14,15 +14,19 @@ import {
   type TunnelStatusDTO,
 } from "./api/bridge";
 import { FooterBar } from "./components/FooterBar";
-import { HeaderBar } from "./components/HeaderBar";
-import { HeroConnectionCard } from "./components/HeroConnectionCard";
+import {
+  HeroConnectionCard,
+  type ThroughputPoint,
+} from "./components/HeroConnectionCard";
 import { HostKeyModal } from "./components/HostKeyModal";
 import { LogDrawer } from "./components/LogDrawer";
 import { ModeRoutingCard } from "./components/ModeRoutingCard";
 import { ProfileModal } from "./components/ProfileModal";
 import { RecoveryBanner } from "./components/RecoveryBanner";
 import { ShareModal } from "./components/ShareModal";
+import { SidebarRail } from "./components/SidebarRail";
 import { VaultUnlockModal } from "./components/VaultUnlockModal";
+import { applyTheme, getInitialTheme, type ThemeId } from "./themes";
 
 const DEFAULT_STATUS: TunnelStatusDTO = {
   state: "disconnected",
@@ -109,6 +113,15 @@ export function App() {
   const [persistentCapBusy, setPersistentCapBusy] = useState(false);
   const [restoringNetwork, setRestoringNetwork] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [themeId, setThemeId] = useState<ThemeId>(getInitialTheme);
+  const [throughputHistory, setThroughputHistory] = useState<ThroughputPoint[]>(
+    [],
+  );
+
+  const handleSelectTheme = useCallback((nextId: ThemeId) => {
+    setThemeId(nextId);
+    applyTheme(nextId);
+  }, []);
 
   const showToast = useCallback(
     (tone: ToastState["tone"], message: string) => {
@@ -207,15 +220,27 @@ export function App() {
         setActiveMode(next.mode === "tun" ? "tun" : "proxy");
       }
       if (next.state === "connected") {
+        setThroughputHistory((prev) => [
+          ...prev.slice(-35),
+          { rx: next.rx_rate_bps, tx: next.tx_rate_bps },
+        ]);
         api
           .ListProfiles()
           .then((list) => setProfiles(list))
           .catch(() => undefined);
+      } else if (next.state === "disconnected" || next.state === "error") {
+        setThroughputHistory([]);
       }
     });
 
     const unsubStats = subscribeEvent("tunnel:stats", (next) => {
       setStatus((prev) => (prev.state === "connected" ? next : prev));
+      if (next.state === "connected") {
+        setThroughputHistory((prev) => [
+          ...prev.slice(-35),
+          { rx: next.rx_rate_bps, tx: next.tx_rate_bps },
+        ]);
+      }
     });
 
     const unsubHostKey = subscribeEvent("tunnel:hostkey_prompt", (prompt) => {
@@ -582,25 +607,12 @@ export function App() {
   }
 
   return (
-    <div className="app-shell">
-      {!isWailsRuntime() && (
-        <div className="preview-ribbon" role="note">
-          Standalone UI Preview (mock backend)
-        </div>
-      )}
-
-      {recovery && !recoveryDismissed && (
-        <RecoveryBanner
-          recovery={recovery}
-          restoring={restoringNetwork}
-          onRestoreNetwork={() => void handleRestoreNetwork()}
-          onDismiss={() => setRecoveryDismissed(true)}
-        />
-      )}
-
-      <HeaderBar
+    <div className="app-cockpit">
+      <SidebarRail
         profiles={profiles}
         activeProfile={activeProfile}
+        tunnelState={status.state}
+        activeRttMs={status.rtt_ms}
         disabled={isTunnelActive}
         onSelectProfile={handleSelectProfile}
         onNewProfile={() => setProfileModal({ open: true, profileId: null })}
@@ -612,74 +624,97 @@ export function App() {
         onOpenShare={() => setShareModalOpen(true)}
       />
 
-      <main className="main-stack">
-        <HeroConnectionCard
-          status={status}
-          tunCaps={tunCaps}
-          activeProfile={activeProfile}
-          busy={isTunnelActive ? disconnectBusy : connectBusy}
-          onConnect={() => void handleConnect()}
-          onDisconnect={() => void handleDisconnect()}
-          onEditProfile={() => {
-            if (activeProfile) {
-              setProfileModal({ open: true, profileId: activeProfile.id });
+      <div className="cockpit-main">
+        {!isWailsRuntime() && (
+          <div className="preview-ribbon" role="note">
+            Standalone UI Preview (mock backend)
+          </div>
+        )}
+
+        {recovery && !recoveryDismissed && (
+          <RecoveryBanner
+            recovery={recovery}
+            restoring={restoringNetwork}
+            onRestoreNetwork={() => void handleRestoreNetwork()}
+            onDismiss={() => setRecoveryDismissed(true)}
+          />
+        )}
+
+        <main className="main-stack">
+          <HeroConnectionCard
+            status={status}
+            tunCaps={tunCaps}
+            activeProfile={activeProfile}
+            busy={isTunnelActive ? disconnectBusy : connectBusy}
+            throughputHistory={throughputHistory}
+            onConnect={() => void handleConnect()}
+            onDisconnect={() => void handleDisconnect()}
+            onEditProfile={() => {
+              if (activeProfile) {
+                setProfileModal({ open: true, profileId: activeProfile.id });
+              }
+            }}
+            onCreateProfile={() =>
+              setProfileModal({ open: true, profileId: null })
             }
-          }}
-          onCreateProfile={() =>
-            setProfileModal({ open: true, profileId: null })
-          }
+          />
+
+          <ModeRoutingCard
+            mode={activeMode}
+            tunEnabled={tunEnabled}
+            tunCaps={tunCaps}
+            isTunnelActive={isTunnelActive}
+            activeProfile={activeProfile}
+            proxyCaps={proxyCaps}
+            envSnippet={envSnippet}
+            bypassBusy={bypassBusy}
+            persistentCapBusy={persistentCapBusy}
+            onModeChange={(nextMode) => {
+              if (isTunnelActive || (nextMode === "tun" && !tunEnabled)) {
+                return;
+              }
+              setActiveMode(nextMode);
+            }}
+            onToggleBypass={(bypass) => void handleToggleBypass(bypass)}
+            onEnablePersistentTUNAccess={() =>
+              void handleEnablePersistentTUNAccess()
+            }
+          />
+        </main>
+
+        {toast && (
+          <div
+            className={`toast toast--${toast.tone}`}
+            role="status"
+            aria-live="polite"
+          >
+            <span>{toast.message}</span>
+          </div>
+        )}
+
+        <LogDrawer
+          open={logsOpen}
+          entries={logs}
+          onClose={() => setLogsOpen(false)}
+          onClear={handleClearLogs}
+          onExportRedacted={() => api.ExportRedactedLogs()}
         />
 
-        <ModeRoutingCard
-          mode={activeMode}
+        <FooterBar
+          logsOpen={logsOpen}
+          unreadSeverity={unreadSeverity}
+          unreadCount={unreadCount}
+          restoringNetwork={restoringNetwork}
           tunEnabled={tunEnabled}
-          tunCaps={tunCaps}
-          isTunnelActive={isTunnelActive}
-          activeProfile={activeProfile}
-          proxyCaps={proxyCaps}
           envSnippet={envSnippet}
-          bypassBusy={bypassBusy}
-          persistentCapBusy={persistentCapBusy}
-          onModeChange={(nextMode) => {
-            if (isTunnelActive || (nextMode === "tun" && !tunEnabled)) {
-              return;
-            }
-            setActiveMode(nextMode);
-          }}
-          onToggleBypass={(bypass) => void handleToggleBypass(bypass)}
-          onEnablePersistentTUNAccess={() =>
-            void handleEnablePersistentTUNAccess()
-          }
+          vaultBackend={vaultBackend}
+          vaultLocked={vaultLocked}
+          themeId={themeId}
+          onToggleLogs={handleToggleLogs}
+          onRestoreNetwork={() => void handleRestoreNetwork()}
+          onSelectTheme={handleSelectTheme}
         />
-      </main>
-
-      {toast && (
-        <div
-          className={`toast toast--${toast.tone}`}
-          role="status"
-          aria-live="polite"
-        >
-          <span>{toast.message}</span>
-        </div>
-      )}
-
-      <LogDrawer
-        open={logsOpen}
-        entries={logs}
-        onClose={() => setLogsOpen(false)}
-        onClear={handleClearLogs}
-        onExportRedacted={() => api.ExportRedactedLogs()}
-      />
-
-      <FooterBar
-        logsOpen={logsOpen}
-        unreadSeverity={unreadSeverity}
-        unreadCount={unreadCount}
-        restoringNetwork={restoringNetwork}
-        tunEnabled={tunEnabled}
-        onToggleLogs={handleToggleLogs}
-        onRestoreNetwork={() => void handleRestoreNetwork()}
-      />
+      </div>
 
       <VaultUnlockModal
         open={vaultBackend === "encrypted-file" && vaultLocked}

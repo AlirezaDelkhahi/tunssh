@@ -538,6 +538,7 @@ type linuxDNSConfigurator struct {
 	resolvConfPath     string
 	resolvBackupPath   string
 	resolvedResolvPath string
+	logger             *slog.Logger
 }
 
 var _ DNSConfigurator = (*linuxDNSConfigurator)(nil)
@@ -554,6 +555,15 @@ func newLinuxDNSConfigurator(opts LinuxOptions) *linuxDNSConfigurator {
 		resolvConfPath:     opts.ResolvConfPath,
 		resolvBackupPath:   opts.ResolvBackupPath,
 		resolvedResolvPath: opts.ResolvedResolvPath,
+		logger:             opts.Logger,
+	}
+}
+
+func (d *linuxDNSConfigurator) flushSystemdResolvedCache(ctx context.Context) {
+	if _, err := d.runCmd(ctx, "resolvectl", "flush-caches"); err != nil {
+		if d.logger != nil {
+			d.logger.Warn("failed to flush systemd-resolved DNS cache", "error", err)
+		}
 	}
 }
 
@@ -744,6 +754,7 @@ func (d *linuxDNSConfigurator) ApplyTUNDNS(ctx context.Context, snap NetworkSnap
 		if _, err := d.runCmd(ctx, "resolvectl", "default-route", tunIface, "true"); err != nil {
 			return fmt.Errorf("set resolvectl default-route on %s: %w", tunIface, err)
 		}
+		d.flushSystemdResolvedCache(ctx)
 		return nil
 	}
 
@@ -824,6 +835,7 @@ func (d *linuxDNSConfigurator) RestoreDNS(ctx context.Context, snap NetworkSnaps
 				}
 			}
 		}
+		d.flushSystemdResolvedCache(ctx)
 		return errors.Join(errs...)
 	}
 

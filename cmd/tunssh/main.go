@@ -289,11 +289,11 @@ func run() error {
 
 	return wails.Run(&options.App{
 		Title:            "tunssh",
-		Width:            460,
-		Height:           680,
-		MinWidth:         420,
-		MinHeight:        620,
-		BackgroundColour: &options.RGBA{R: 11, G: 15, B: 23, A: 255},
+		Width:            980,
+		Height:           650,
+		MinWidth:         840,
+		MinHeight:        580,
+		BackgroundColour: &options.RGBA{R: 18, G: 16, B: 14, A: 255},
 		AssetServer: &assetserver.Options{
 			Assets: distFS,
 		},

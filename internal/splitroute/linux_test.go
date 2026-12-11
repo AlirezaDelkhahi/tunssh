@@ -3,8 +3,10 @@
 package splitroute
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -85,6 +87,7 @@ func TestLinuxDNSConfiguratorSystemdResolved(t *testing.T) {
 		"resolvectl dns tunssh0 198.18.0.2",
 		"resolvectl domain tunssh0 ~.",
 		"resolvectl default-route tunssh0 true",
+		"resolvectl flush-caches",
 	}
 	if !slices.Equal(cmds, wantApply) {
 		t.Fatalf("ApplyTUNDNS commands mismatch:\ngot:  %v\nwant: %v", cmds, wantApply)
@@ -98,6 +101,7 @@ func TestLinuxDNSConfiguratorSystemdResolved(t *testing.T) {
 		"resolvectl revert tunssh0",
 		"resolvectl default-route eth0 true",
 		"resolvectl default-route wlan0 false",
+		"resolvectl flush-caches",
 	}
 	if !slices.Equal(cmds, wantRestore) {
 		t.Fatalf("RestoreDNS commands mismatch:\ngot:  %v\nwant: %v", cmds, wantRestore)
@@ -338,4 +342,62 @@ func TestLinuxIsTUNDNSActiveAndSplitPrefixDetection(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestLinuxDNSConfiguratorFlushCachesFailureIgnored(t *testing.T) {
+	ctx := context.Background()
+	var cmds []string
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	dns := newLinuxDNSConfigurator(LinuxOptions{
+		Logger: logger,
+		LookPath: func(file string) (string, error) {
+			if file == "resolvectl" || file == "systemctl" {
+				return "/usr/bin/" + file, nil
+			}
+			return "", errors.New("not found")
+		},
+		RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
+			cmd := name + " " + strings.Join(args, " ")
+			cmds = append(cmds, cmd)
+			if cmd == "resolvectl flush-caches" {
+				return "", errors.New("flush-caches failed")
+			}
+			return "", nil
+		},
+	})
+
+	snap := NetworkSnapshot{
+		OrigIfaceName:  "eth0",
+		OrigIfaceIndex: 2,
+		TUNIfaceName:   TUNIfaceName,
+		DNSStrategy:    dnsStrategySystemdResolved,
+		LinuxDNSBackups: []LinuxDNSBackup{
+			{IfIndex: 2, IfName: "eth0", DefaultRoute: true},
+		},
+	}
+
+	if err := dns.ApplyTUNDNS(ctx, snap, netip.MustParseAddr(TUNDNSServer)); err != nil {
+		t.Fatalf("ApplyTUNDNS failed when flush-caches errored: %v", err)
+	}
+	if !slices.Contains(cmds, "resolvectl flush-caches") {
+		t.Fatalf("expected ApplyTUNDNS to invoke resolvectl flush-caches, got: %v", cmds)
+	}
+	if !strings.Contains(logBuf.String(), "failed to flush systemd-resolved DNS cache") {
+		t.Fatalf("expected warning log for flush-caches failure during ApplyTUNDNS, got: %s", logBuf.String())
+	}
+
+	cmds = nil
+	logBuf.Reset()
+
+	if err := dns.RestoreDNS(ctx, snap); err != nil {
+		t.Fatalf("RestoreDNS failed when flush-caches errored: %v", err)
+	}
+	if !slices.Contains(cmds, "resolvectl flush-caches") {
+		t.Fatalf("expected RestoreDNS to invoke resolvectl flush-caches, got: %v", cmds)
+	}
+	if !strings.Contains(logBuf.String(), "failed to flush systemd-resolved DNS cache") {
+		t.Fatalf("expected warning log for flush-caches failure during RestoreDNS, got: %s", logBuf.String())
+	}
 }

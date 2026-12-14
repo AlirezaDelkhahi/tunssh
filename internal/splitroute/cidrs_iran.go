@@ -13,6 +13,8 @@ const (
 	TUNIPv4Addr = "198.18.0.1"
 	// TUNDNSServer is the virtual DNS interceptor address inside the TUN subnet.
 	TUNDNSServer = "198.18.0.2"
+	// TUNDNSServer6 is the virtual IPv6 DNS interceptor address inside the TUN ULA subnet.
+	TUNDNSServer6 = "fd98:18::2"
 	// TUNIPv6CIDR is the ULA IPv6 CIDR assigned to the TUN interface for IPv6 leak prevention.
 	TUNIPv6CIDR = "fd98:18::1/64"
 	// TUNMTU is the conservative TUN MTU chosen to avoid PPPoE/LTE fragmentation.

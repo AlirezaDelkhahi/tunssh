@@ -180,6 +180,9 @@ func TestConstantsAndIranCIDRsValidNonOverlapping(t *testing.T) {
 	if TUNDNSServer != "198.18.0.2" {
 		t.Fatalf("TUNDNSServer = %q, want 198.18.0.2", TUNDNSServer)
 	}
+	if TUNDNSServer6 != "fd98:18::2" {
+		t.Fatalf("TUNDNSServer6 = %q, want fd98:18::2", TUNDNSServer6)
+	}
 	if TUNIPv6CIDR != "fd98:18::1/64" {
 		t.Fatalf("TUNIPv6CIDR = %q, want fd98:18::1/64", TUNIPv6CIDR)
 	}

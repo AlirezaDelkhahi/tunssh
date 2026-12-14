@@ -610,7 +610,7 @@ func (d *windowsDNSConfigurator) CaptureDNS(ctx context.Context, origIfaceName s
 		})
 
 		for _, addr := range a.dnsServers {
-			if addr.IsLoopback() || addr == tunDNSAddrParsed || addr.IsLinkLocalUnicast() {
+			if addr.IsLoopback() || addr == tunDNSAddrParsed || addr == tunDNS6AddrParsed || addr.IsLinkLocalUnicast() {
 				continue
 			}
 			if isOrig {
@@ -627,6 +627,15 @@ func (d *windowsDNSConfigurator) CaptureDNS(ctx context.Context, origIfaceName s
 	}
 
 	return dnsStrategyWindowsNetsh, origDNS, backups, nil, "", nil
+}
+
+func (d *windowsDNSConfigurator) applyAdapterIPv6TUNDNS(ctx context.Context, ifaceName string) {
+	// Setting a static IPv6 DNS address overrides Router Advertisement (RDNSS) and DHCPv6
+	// DNS servers (whereas `delete dnsservers ... all` reverts to automatic RDNSS, leaking
+	// link-local ISP router DNS). Queries to fd98:18::2:53 route into tunssh0 (fd98:18::1/64)
+	// and are intercepted by the embedded DNS server. Ignore errors when IPv6 is disabled.
+	_, _ = d.runCmd(ctx, "netsh", "interface", "ipv6", "set", "dnsservers",
+		"name="+ifaceName, "source=static", "address="+TUNDNSServer6, "register=none", "validate=no")
 }
 
 func (d *windowsDNSConfigurator) ApplyTUNDNS(ctx context.Context, snap NetworkSnapshot, tunDNS netip.Addr) error {
@@ -654,8 +663,8 @@ func (d *windowsDNSConfigurator) ApplyTUNDNS(ctx context.Context, snap NetworkSn
 			"name="+name, "source=static", "address="+tunDNS.String(), "register=none", "validate=no"); err != nil {
 			return fmt.Errorf("set IPv4 DNS on %q: %w", name, err)
 		}
-		// Prevent Windows SMHNR leaks over physical IPv6 DNS servers.
-		_, _ = d.runCmd(ctx, "netsh", "interface", "ipv6", "delete", "dnsservers", "name="+name, "all")
+		// Override Windows IPv6 RDNSS/DHCPv6 DNS servers so SMHNR/IPv6 resolvers don't leak to ISP DNS.
+		d.applyAdapterIPv6TUNDNS(ctx, name)
 	}
 
 	if len(seen) == 0 {
@@ -664,7 +673,7 @@ func (d *windowsDNSConfigurator) ApplyTUNDNS(ctx context.Context, snap NetworkSn
 				"name="+orig, "source=static", "address="+tunDNS.String(), "register=none", "validate=no"); err != nil {
 				return fmt.Errorf("set IPv4 DNS on %q: %w", orig, err)
 			}
-			_, _ = d.runCmd(ctx, "netsh", "interface", "ipv6", "delete", "dnsservers", "name="+orig, "all")
+			d.applyAdapterIPv6TUNDNS(ctx, orig)
 		}
 	}
 
@@ -674,7 +683,7 @@ func (d *windowsDNSConfigurator) ApplyTUNDNS(ctx context.Context, snap NetworkSn
 				"name="+tunIface, "source=static", "address="+tunDNS.String(), "register=none", "validate=no"); err != nil {
 				return fmt.Errorf("set IPv4 DNS on TUN %q: %w", tunIface, err)
 			}
-			_, _ = d.runCmd(ctx, "netsh", "interface", "ipv6", "delete", "dnsservers", "name="+tunIface, "all")
+			d.applyAdapterIPv6TUNDNS(ctx, tunIface)
 		}
 	}
 
@@ -767,13 +776,15 @@ func (d *windowsDNSConfigurator) IsTUNDNSActive(ctx context.Context, tunIface st
 				return true, nil
 			}
 			for _, dnsIP := range a.dnsServers {
-				if dnsIP.Unmap() == tunDNSAddrParsed {
+				unmapped := dnsIP.Unmap()
+				if unmapped == tunDNSAddrParsed || unmapped == tunDNS6AddrParsed {
 					return true, nil
 				}
 			}
 			if a.adapterGUID != "" {
 				if hasStaticNameServer(tcpipInterfacesKeyPath+a.adapterGUID, tunDNSAddrParsed) ||
-					hasStaticNameServer(tcpip6InterfacesKeyPath+a.adapterGUID, tunDNSAddrParsed) {
+					hasStaticNameServer(tcpip6InterfacesKeyPath+a.adapterGUID, tunDNSAddrParsed) ||
+					hasStaticNameServer(tcpip6InterfacesKeyPath+a.adapterGUID, tunDNS6AddrParsed) {
 					return true, nil
 				}
 			}
@@ -781,7 +792,8 @@ func (d *windowsDNSConfigurator) IsTUNDNSActive(ctx context.Context, tunIface st
 	}
 
 	if registryTreeContainsNameServer(tcpipInterfacesKeyPath, tunDNSAddrParsed) ||
-		registryTreeContainsNameServer(tcpip6InterfacesKeyPath, tunDNSAddrParsed) {
+		registryTreeContainsNameServer(tcpip6InterfacesKeyPath, tunDNSAddrParsed) ||
+		registryTreeContainsNameServer(tcpip6InterfacesKeyPath, tunDNS6AddrParsed) {
 		return true, nil
 	}
 	if err != nil {
@@ -820,7 +832,7 @@ func readStaticNameServers(regKeyPath string) []string {
 	addrs := readRegistryNameServerAddrs(regKeyPath)
 	var out []string
 	for _, addr := range addrs {
-		if !addr.IsUnspecified() && !addr.IsLoopback() && addr != tunDNSAddrParsed {
+		if !addr.IsUnspecified() && !addr.IsLoopback() && addr != tunDNSAddrParsed && addr != tunDNS6AddrParsed {
 			out = append(out, addr.String())
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1246,7 +1247,7 @@ func (s *AppService) connectTUN(
 	populateSnapshotInstalledRoutes(&snap, vpsIP, prof.BypassIranLAN)
 
 	var dialControl func(network, address string, c syscall.RawConn) error
-	if !caps.RequiresElevation && snap.OrigIfaceName != "" {
+	if (!caps.RequiresElevation || runtime.GOOS == "windows") && (snap.OrigIfaceName != "" || snap.OrigIfaceIndex > 0) {
 		dialControl = splitroute.BindToInterfaceControl(snap.OrigIfaceName, snap.OrigIfaceIndex, vpsIP.Is6())
 	}
 

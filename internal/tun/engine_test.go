@@ -371,12 +371,17 @@ func TestCustomProxy_DialUDP_RedirectsDNS53AndRewritesSourceAddr(t *testing.T) {
 		DNSUDPAddr:   dnsAddr,
 	})
 
-	for _, dstIP := range []string{"198.18.0.2", "8.8.8.8"} {
+	for _, dstIP := range []string{"198.18.0.2", "8.8.8.8", "fd98:18::2"} {
+		parsedDst := netip.MustParseAddr(dstIP)
+		srcIP := netip.MustParseAddr("198.18.0.1")
+		if parsedDst.Is6() {
+			srcIP = netip.MustParseAddr("fd98:18::1")
+		}
 		md := &M.Metadata{
 			Network: M.UDP,
-			SrcIP:   netip.MustParseAddr("198.18.0.1"),
+			SrcIP:   srcIP,
 			SrcPort: 51234,
-			DstIP:   netip.MustParseAddr(dstIP),
+			DstIP:   parsedDst,
 			DstPort: 53,
 		}
 

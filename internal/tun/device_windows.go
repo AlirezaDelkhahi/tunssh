@@ -206,7 +206,6 @@ func configureWindowsIPv4(netshPath, ifaceName string, p4 netip.Prefix, mtu int)
 		"source=static",
 		"address="+ipStr,
 		"mask="+maskIP.String(),
-		"store=active",
 	); err != nil {
 		return fmt.Errorf("tun: configure IPv4 address %s on %q: %w", p4.String(), ifaceName, err)
 	}
@@ -240,7 +239,6 @@ func configureWindowsIPv6(netshPath, ifaceName string, p6 netip.Prefix, mtu int)
 		"interface", "ipv6", "set", "address",
 		"interface="+ifaceName,
 		"address="+p6.String(),
-		"store=active",
 	)
 }
 

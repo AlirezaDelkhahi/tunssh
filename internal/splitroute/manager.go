@@ -23,6 +23,7 @@ var (
 	tunIPv4AddrParsed = netip.MustParseAddr(TUNIPv4Addr)
 	tunIPv6AddrParsed = netip.MustParseAddr(tunIPv6Addr)
 	tunDNSAddrParsed  = netip.MustParseAddr(TUNDNSServer)
+	tunDNS6AddrParsed = netip.MustParseAddr(TUNDNSServer6)
 
 	ipv4SplitPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/1"),

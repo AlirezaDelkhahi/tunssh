@@ -1124,6 +1124,29 @@ func TestVisionFastRejectsUDP443AndAllowsOtherUDP(t *testing.T) {
 	})
 }
 
+func TestShouldBlockUDP443(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  profile.VLESSConfig
+		want bool
+	}{
+		{name: "tcp vision", cfg: profile.VLESSConfig{Network: "tcp", Flow: "xtls-rprx-vision"}, want: true},
+		{name: "tcp vision uppercase", cfg: profile.VLESSConfig{Network: "tcp", Flow: " XTLS-RPRX-VISION "}, want: true},
+		{name: "xhttp auto", cfg: profile.VLESSConfig{Network: "xhttp", Mode: "auto"}, want: true},
+		{name: "xhttp uppercase", cfg: profile.VLESSConfig{Network: " XHTTP "}, want: true},
+		{name: "tcp plain", cfg: profile.VLESSConfig{Network: "tcp"}, want: false},
+		{name: "grpc", cfg: profile.VLESSConfig{Network: "grpc"}, want: false},
+		{name: "ws", cfg: profile.VLESSConfig{Network: "ws"}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ShouldBlockUDP443(tc.cfg); got != tc.want {
+				t.Fatalf("ShouldBlockUDP443(%+v) = %v, want %v", tc.cfg, got, tc.want)
+			}
+		})
+	}
+}
+
 type mockCloseWriteConn struct {
 	net.Conn
 	closeWriteCalled atomic.Bool

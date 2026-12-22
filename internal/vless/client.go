@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/AlirezaDelkhahi/tunssh/internal/profile"
 	xcommon "github.com/xtls/xray-core/common"
 	xbuf "github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -826,8 +827,16 @@ func resolveProbeTarget(cfg ConnectConfig) (host string, port int, httpHost stri
 	return defaultProbeHost, defaultProbePort, defaultProbeHTTPHost, defaultProbePath, nil
 }
 
+// ShouldBlockUDP443 reports whether UDP port 443 (QUIC) should be fast-rejected
+// for cfg so browsers and apps fall back cleanly to TCP/HTTP2 instead of
+// tunneling QUIC over TCP-based Vision or XHTTP transports.
+func ShouldBlockUDP443(cfg profile.VLESSConfig) bool {
+	return strings.EqualFold(strings.TrimSpace(cfg.Flow), "xtls-rprx-vision") ||
+		strings.EqualFold(strings.TrimSpace(cfg.Network), "xhttp")
+}
+
 func isUDP443BlockedForSession(sess *vlessSession, port int) bool {
-	return port == 443 && strings.EqualFold(strings.TrimSpace(sess.cfg.VLESS.Flow), "xtls-rprx-vision")
+	return port == 443 && ShouldBlockUDP443(sess.cfg.VLESS)
 }
 
 func parseTargetAddress(address string) (string, int, xnet.Address, error) {

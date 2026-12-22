@@ -1313,7 +1313,7 @@ func (s *AppService) connectTUN(
 	}
 
 	isVLESS := proto == profile.ProtocolVLESS
-	blockUDP443 := isVLESS && prof.VLESS != nil && strings.EqualFold(strings.TrimSpace(prof.VLESS.Flow), "xtls-rprx-vision")
+	blockUDP443 := isVLESS && prof.VLESS != nil && vless.ShouldBlockUDP443(*prof.VLESS)
 	tunReq := TUNStartRequest{
 		Snapshot:      snap,
 		BypassIranLAN: prof.BypassIranLAN,

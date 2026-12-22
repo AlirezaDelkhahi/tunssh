@@ -3260,6 +3260,68 @@ func TestAppService_VLESSConnectProxyAndTUN(t *testing.T) {
 			t.Fatalf("Disconnect: %v", err)
 		}
 	})
+
+	t.Run("Full TUN mode sets BlockUDP443=true for VLESS xhttp", func(t *testing.T) {
+		tunCtrl := newMockTUNSessionController()
+		tunCtrl.caps.RequiresElevation = false
+		tunCtrl.prepareSnap.OrigIfaceName = "eth0"
+		tunCtrl.prepareSnap.OrigIfaceIndex = 3
+
+		resolveFn := func(_ context.Context, host string) (netip.Addr, error) {
+			return netip.MustParseAddr("198.51.100.44"), nil
+		}
+
+		h, _ := newVLESSAppHarness(t, 25*time.Millisecond, tunCtrl, resolveFn, nil, nil)
+		ctx := context.Background()
+		h.svc.Startup(ctx)
+		if err := h.svc.UnlockVault("VaultPass!XHTTPTUN"); err != nil {
+			t.Fatalf("UnlockVault: %v", err)
+		}
+
+		const testUUID = "eeeeeeee-ffff-4000-8000-222222222222"
+		prof, err := h.svc.SaveProfile(SaveProfileRequest{
+			Name:          "VLESS-XHTTP-TUN",
+			Host:          "xhttp.vless.test",
+			Port:          8443,
+			Protocol:      "vless",
+			BypassIranLAN: true,
+			PreferredMode: string(profile.ModeTUN),
+			VLESSUUID:     testUUID,
+			VLESS: &profile.VLESSConfig{
+				Network:     "xhttp",
+				Security:    "reality",
+				SNI:         "xhttp.vless.test",
+				Fingerprint: "chrome",
+				PublicKey:   "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+				ShortID:     "deadbeef",
+				SpiderX:     "/",
+				Path:        "/xhttp",
+				Mode:        "auto",
+				EnableUDP:   true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("SaveProfile: %v", err)
+		}
+
+		if err := h.svc.Connect(prof.ID, string(profile.ModeTUN)); err != nil {
+			t.Fatalf("Connect TUN: %v", err)
+		}
+
+		tunCtrl.mu.Lock()
+		startReqs := append([]TUNStartRequest(nil), tunCtrl.startReqs...)
+		tunCtrl.mu.Unlock()
+		if len(startReqs) != 1 {
+			t.Fatalf("expected 1 StartTUN call, got %d", len(startReqs))
+		}
+		if !startReqs[0].BlockUDP443 || !startReqs[0].EnableUDP {
+			t.Fatalf("expected BlockUDP443=true and EnableUDP=true for xhttp, got %+v", startReqs[0])
+		}
+
+		if err := h.svc.Disconnect(); err != nil {
+			t.Fatalf("Disconnect: %v", err)
+		}
+	})
 }
 
 func TestAppService_ProtocolSwitchingAndSnapshotIsolation(t *testing.T) {

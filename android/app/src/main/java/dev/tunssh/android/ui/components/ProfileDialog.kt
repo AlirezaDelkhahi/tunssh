@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,6 +52,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.tunssh.android.model.AuthType
+import dev.tunssh.android.model.HostKeyPinDTO
 import dev.tunssh.android.model.ParsedVlessDTO
 import dev.tunssh.android.model.Profile
 import dev.tunssh.android.model.TunnelProtocol
@@ -64,7 +64,121 @@ private val QUICK_PORTS = listOf(22, 443, 2053, 8443)
 private val VLESS_NETWORKS = listOf("tcp", "xhttp", "ws", "grpc", "httpupgrade")
 private val VLESS_SECURITIES = listOf("reality", "tls", "none")
 
-@OptIn(ExperimentalLayoutApi::class)
+private data class ProfileFormState(
+    val protocol: String = TunnelProtocol.SSH,
+    val name: String = "",
+    val host: String = "",
+    val portText: String = "22",
+    val username: String = "root",
+    val authType: String = AuthType.PASSWORD,
+    val password: String = "",
+    val showPassword: Boolean = false,
+    val privateKey: String = "",
+    val keyPassphrase: String = "",
+    val showPassphrase: Boolean = false,
+    val bypassIranLan: Boolean = true,
+    val vlessUriInput: String = "",
+    val vlessParseStatus: String? = null,
+    val vlessParseBusy: Boolean = false,
+    val vlessUuid: String = "",
+    val showVlessUuid: Boolean = false,
+    val vlessNetwork: String = "tcp",
+    val vlessSecurity: String = "reality",
+    val vlessFlow: String = "",
+    val vlessEncryption: String = "none",
+    val vlessSni: String = "",
+    val vlessFingerprint: String = "chrome",
+    val vlessPublicKey: String = "",
+    val vlessShortId: String = "",
+    val vlessSpiderX: String = "",
+    val vlessAlpnCsv: String = "",
+    val vlessHost: String = "",
+    val vlessPath: String = "",
+    val vlessServiceName: String = "",
+    val vlessMode: String = "",
+    val vlessAllowInsecure: Boolean = false,
+    val vlessEnableUdp: Boolean = true,
+    val errorText: String? = null,
+) {
+    val isVless: Boolean get() = protocol == TunnelProtocol.VLESS
+
+    fun applyParsedVless(parsed: ParsedVlessDTO): ProfileFormState = copy(
+        name = parsed.name.ifBlank { name },
+        host = parsed.host,
+        portText = parsed.port.toString(),
+        vlessUuid = parsed.vlessUuid,
+        vlessNetwork = parsed.vless.network.ifBlank { "tcp" },
+        vlessSecurity = parsed.vless.security.ifBlank { "none" },
+        vlessFlow = parsed.vless.flow,
+        vlessEncryption = parsed.vless.encryption.ifBlank { "none" },
+        vlessSni = parsed.vless.sni,
+        vlessFingerprint = parsed.vless.fingerprint.ifBlank { "chrome" },
+        vlessPublicKey = parsed.vless.publicKey,
+        vlessShortId = parsed.vless.shortId,
+        vlessSpiderX = parsed.vless.spiderX,
+        vlessAlpnCsv = parsed.vless.alpn.joinToString(","),
+        vlessHost = parsed.vless.host,
+        vlessPath = parsed.vless.path,
+        vlessServiceName = parsed.vless.serviceName,
+        vlessMode = parsed.vless.mode,
+        vlessAllowInsecure = parsed.vless.allowInsecure,
+        vlessEnableUdp = parsed.vless.enableUdp,
+        vlessParseStatus = "Parsed ${parsed.host}:${parsed.port}",
+        vlessParseBusy = false,
+        errorText = null,
+    )
+
+    fun toVlessConfig(): VlessConfigDTO = VlessConfigDTO(
+        flow = if (vlessNetwork == "tcp") vlessFlow.trim() else "",
+        encryption = vlessEncryption.trim().ifBlank { "none" },
+        network = vlessNetwork,
+        security = vlessSecurity,
+        sni = vlessSni.trim(),
+        fingerprint = vlessFingerprint.trim(),
+        publicKey = vlessPublicKey.trim(),
+        shortId = vlessShortId.trim(),
+        spiderX = vlessSpiderX.trim(),
+        alpn = vlessAlpnCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() },
+        host = vlessHost.trim(),
+        path = vlessPath.trim(),
+        serviceName = vlessServiceName.trim(),
+        mode = vlessMode.trim(),
+        allowInsecure = vlessAllowInsecure,
+        enableUdp = vlessEnableUdp,
+    )
+
+    companion object {
+        fun from(profile: Profile?): ProfileFormState {
+            val vless = profile?.vless ?: VlessConfigDTO()
+            return ProfileFormState(
+                protocol = if (profile?.isVless() == true) TunnelProtocol.VLESS else TunnelProtocol.SSH,
+                name = profile?.name.orEmpty(),
+                host = profile?.host.orEmpty(),
+                portText = (profile?.port ?: 22).toString(),
+                username = profile?.username ?: "root",
+                authType = profile?.authType ?: AuthType.PASSWORD,
+                bypassIranLan = profile?.bypassIranLan ?: true,
+                vlessNetwork = vless.network.ifBlank { "tcp" },
+                vlessSecurity = vless.security.ifBlank { "reality" },
+                vlessFlow = vless.flow,
+                vlessEncryption = vless.encryption.ifBlank { "none" },
+                vlessSni = vless.sni,
+                vlessFingerprint = vless.fingerprint.ifBlank { "chrome" },
+                vlessPublicKey = vless.publicKey,
+                vlessShortId = vless.shortId,
+                vlessSpiderX = vless.spiderX,
+                vlessAlpnCsv = vless.alpn.joinToString(","),
+                vlessHost = vless.host,
+                vlessPath = vless.path,
+                vlessServiceName = vless.serviceName,
+                vlessMode = vless.mode,
+                vlessAllowInsecure = vless.allowInsecure,
+                vlessEnableUdp = vless.enableUdp,
+            )
+        }
+    }
+}
+
 @Composable
 fun ProfileDialog(
     profile: Profile?,
@@ -92,60 +206,18 @@ fun ProfileDialog(
 ) {
     val isEditing = profile != null
     val scope = rememberCoroutineScope()
-    val initialVless = profile?.vless ?: VlessConfigDTO()
-
-    var protocol by remember(profile?.id) {
-        mutableStateOf(
-            if (profile?.isVless() == true) TunnelProtocol.VLESS else TunnelProtocol.SSH,
-        )
-    }
-    var name by remember(profile?.id) { mutableStateOf(profile?.name.orEmpty()) }
-    var host by remember(profile?.id) { mutableStateOf(profile?.host.orEmpty()) }
-    var portText by remember(profile?.id) { mutableStateOf((profile?.port ?: 22).toString()) }
-    var username by remember(profile?.id) { mutableStateOf(profile?.username ?: "root") }
-    var authType by remember(profile?.id) { mutableStateOf(profile?.authType ?: AuthType.PASSWORD) }
-    var password by remember(profile?.id) { mutableStateOf("") }
-    var showPassword by remember { mutableStateOf(false) }
-    var privateKey by remember(profile?.id) { mutableStateOf("") }
-    var keyPassphrase by remember(profile?.id) { mutableStateOf("") }
-    var showPassphrase by remember { mutableStateOf(false) }
-    var bypassIranLan by remember(profile?.id) { mutableStateOf(profile?.bypassIranLan ?: true) }
-
-    // VLESS fields
-    var vlessUriInput by remember(profile?.id) { mutableStateOf("") }
-    var vlessParseStatus by remember(profile?.id) { mutableStateOf<String?>(null) }
-    var vlessParseBusy by remember { mutableStateOf(false) }
-    var vlessUuid by remember(profile?.id) { mutableStateOf("") }
-    var showVlessUuid by remember { mutableStateOf(false) }
-    var vlessNetwork by remember(profile?.id) { mutableStateOf(initialVless.network.ifBlank { "tcp" }) }
-    var vlessSecurity by remember(profile?.id) { mutableStateOf(initialVless.security.ifBlank { "reality" }) }
-    var vlessFlow by remember(profile?.id) { mutableStateOf(initialVless.flow) }
-    var vlessEncryption by remember(profile?.id) { mutableStateOf(initialVless.encryption.ifBlank { "none" }) }
-    var vlessSni by remember(profile?.id) { mutableStateOf(initialVless.sni) }
-    var vlessFingerprint by remember(profile?.id) { mutableStateOf(initialVless.fingerprint.ifBlank { "chrome" }) }
-    var vlessPublicKey by remember(profile?.id) { mutableStateOf(initialVless.publicKey) }
-    var vlessShortId by remember(profile?.id) { mutableStateOf(initialVless.shortId) }
-    var vlessSpiderX by remember(profile?.id) { mutableStateOf(initialVless.spiderX) }
-    var vlessAlpnCsv by remember(profile?.id) { mutableStateOf(initialVless.alpn.joinToString(",")) }
-    var vlessHost by remember(profile?.id) { mutableStateOf(initialVless.host) }
-    var vlessPath by remember(profile?.id) { mutableStateOf(initialVless.path) }
-    var vlessServiceName by remember(profile?.id) { mutableStateOf(initialVless.serviceName) }
-    var vlessMode by remember(profile?.id) { mutableStateOf(initialVless.mode) }
-    var vlessAllowInsecure by remember(profile?.id) { mutableStateOf(initialVless.allowInsecure) }
-    var vlessEnableUdp by remember(profile?.id) { mutableStateOf(initialVless.enableUdp) }
-
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var form by remember(profile?.id) { mutableStateOf(ProfileFormState.from(profile)) }
 
     LaunchedEffect(pickedPrivateKey) {
         if (!pickedPrivateKey.isNullOrBlank()) {
-            protocol = TunnelProtocol.SSH
-            authType = AuthType.KEY
-            privateKey = pickedPrivateKey
+            form = form.copy(
+                protocol = TunnelProtocol.SSH,
+                authType = AuthType.KEY,
+                privateKey = pickedPrivateKey,
+            )
             onConsumePickedPrivateKey()
         }
     }
-
-    val isVless = protocol == TunnelProtocol.VLESS
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -163,721 +235,86 @@ fun ProfileDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "Protocol",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = TunSshColors.TextMuted,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        FilterChip(
-                            selected = !isVless,
-                            onClick = {
-                                protocol = TunnelProtocol.SSH
-                                if (!isEditing && portText == "443") portText = "22"
-                                errorText = null
-                            },
-                            label = { Text("SSH") },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = TunSshColors.AccentBlue.copy(alpha = 0.2f),
-                                selectedLabelColor = TunSshColors.AccentBlue,
-                            ),
-                            modifier = Modifier.weight(1f),
+                ProfileProtocolSelector(
+                    isVless = form.isVless,
+                    onSelectSsh = {
+                        form = form.copy(
+                            protocol = TunnelProtocol.SSH,
+                            portText = if (!isEditing && form.portText == "443") "22" else form.portText,
+                            errorText = null,
                         )
-                        FilterChip(
-                            selected = isVless,
-                            onClick = {
-                                protocol = TunnelProtocol.VLESS
-                                if (!isEditing && portText == "22") portText = "443"
-                                errorText = null
-                            },
-                            label = { Text("VLESS") },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = TunSshColors.AccentBlue.copy(alpha = 0.2f),
-                                selectedLabelColor = TunSshColors.AccentBlue,
-                            ),
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-
-                if (isVless) {
-                    Surface(
-                        color = TunSshColors.BgInset,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedTextField(
-                                value = vlessUriInput,
-                                onValueChange = {
-                                    vlessUriInput = it
-                                    vlessParseStatus = null
-                                },
-                                label = { Text("Quick Paste vless:// URI") },
-                                placeholder = { Text("vless://uuid@host:443?...") },
-                                minLines = 2,
-                                maxLines = 3,
-                                textStyle = MaterialTheme.typography.bodySmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                ),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = vlessParseStatus.orEmpty(),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (vlessParseStatus?.startsWith("Parsed") == true) {
-                                        TunSshColors.ConnectedGreen
-                                    } else {
-                                        TunSshColors.ErrorRed
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                FilledTonalButton(
-                                    enabled = !vlessParseBusy && vlessUriInput.isNotBlank(),
-                                    onClick = {
-                                        vlessParseBusy = true
-                                        vlessParseStatus = null
-                                        errorText = null
-                                        scope.launch {
-                                            runCatching {
-                                                onParseVlessUri(vlessUriInput.trim())
-                                            }.onSuccess { parsed ->
-                                                if (parsed.name.isNotBlank()) name = parsed.name
-                                                host = parsed.host
-                                                portText = parsed.port.toString()
-                                                vlessUuid = parsed.vlessUuid
-                                                vlessNetwork = parsed.vless.network.ifBlank { "tcp" }
-                                                vlessSecurity = parsed.vless.security.ifBlank { "none" }
-                                                vlessFlow = parsed.vless.flow
-                                                vlessEncryption = parsed.vless.encryption.ifBlank { "none" }
-                                                vlessSni = parsed.vless.sni
-                                                vlessFingerprint = parsed.vless.fingerprint.ifBlank { "chrome" }
-                                                vlessPublicKey = parsed.vless.publicKey
-                                                vlessShortId = parsed.vless.shortId
-                                                vlessSpiderX = parsed.vless.spiderX
-                                                vlessAlpnCsv = parsed.vless.alpn.joinToString(",")
-                                                vlessHost = parsed.vless.host
-                                                vlessPath = parsed.vless.path
-                                                vlessServiceName = parsed.vless.serviceName
-                                                vlessMode = parsed.vless.mode
-                                                vlessAllowInsecure = parsed.vless.allowInsecure
-                                                vlessEnableUdp = parsed.vless.enableUdp
-                                                vlessParseStatus = "Parsed ${parsed.host}:${parsed.port}"
-                                            }.onFailure { err ->
-                                                vlessParseStatus = err.message ?: "Invalid vless:// URI"
-                                            }
-                                            vlessParseBusy = false
-                                        }
-                                    },
-                                ) {
-                                    Text(if (vlessParseBusy) "Parsing..." else "Parse URI")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Profile Name") },
-                    placeholder = { Text(if (isVless) "e.g. Paris Reality" else "e.g. Germany VPS") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                OutlinedTextField(
-                    value = host,
-                    onValueChange = {
-                        host = it
-                        errorText = null
                     },
-                    label = { Text("Server Host or IP") },
-                    placeholder = { Text("vpn.example.com") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    onSelectVless = {
+                        form = form.copy(
+                            protocol = TunnelProtocol.VLESS,
+                            portText = if (!isEditing && form.portText == "22") "443" else form.portText,
+                            errorText = null,
+                        )
+                    },
                 )
 
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(
-                        value = portText,
-                        onValueChange = { next ->
-                            if (next.length <= 5 && next.all { it.isDigit() }) {
-                                portText = next
-                                errorText = null
+                if (form.isVless) {
+                    VlessQuickPasteCard(
+                        uriInput = form.vlessUriInput,
+                        status = form.vlessParseStatus,
+                        busy = form.vlessParseBusy,
+                        onUriChange = {
+                            form = form.copy(vlessUriInput = it, vlessParseStatus = null)
+                        },
+                        onParseClick = {
+                            val raw = form.vlessUriInput.trim()
+                            form = form.copy(vlessParseBusy = true, vlessParseStatus = null, errorText = null)
+                            scope.launch {
+                                runCatching { onParseVlessUri(raw) }
+                                    .onSuccess { parsed -> form = form.applyParsedVless(parsed) }
+                                    .onFailure { err ->
+                                        form = form.copy(
+                                            vlessParseBusy = false,
+                                            vlessParseStatus = err.message ?: "Invalid vless:// URI",
+                                        )
+                                    }
                             }
                         },
-                        label = { Text(if (isVless) "VLESS Port" else "SSH Port") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth(),
                     )
-
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        QUICK_PORTS.forEach { qp ->
-                            val selected = portText == qp.toString()
-                            FilterChip(
-                                selected = selected,
-                                onClick = { portText = qp.toString() },
-                                label = { Text(":$qp") },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = TunSshColors.AccentBlue.copy(alpha = 0.2f),
-                                    selectedLabelColor = TunSshColors.AccentBlue,
-                                ),
-                            )
-                        }
-                    }
                 }
 
-                if (isVless) {
-                    OutlinedTextField(
-                        value = vlessUuid,
-                        onValueChange = {
-                            vlessUuid = it
-                            errorText = null
-                        },
-                        label = { Text("UUID") },
-                        placeholder = {
-                            Text(
-                                if (isEditing && profile?.isVless() == true) {
-                                    "Leave blank to keep saved UUID"
-                                } else {
-                                    "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                                },
-                            )
-                        },
-                        singleLine = true,
-                        visualTransformation = if (showVlessUuid) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        trailingIcon = {
-                            IconButton(onClick = { showVlessUuid = !showVlessUuid }) {
-                                Icon(
-                                    imageVector = if (showVlessUuid) {
-                                        Icons.Rounded.VisibilityOff
-                                    } else {
-                                        Icons.Rounded.Visibility
-                                    },
-                                    contentDescription = "Toggle UUID visibility",
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
+                CommonEndpointFields(
+                    form = form,
+                    onChange = { form = it },
+                )
+
+                if (form.isVless) {
+                    VlessFieldsSection(
+                        form = form,
+                        isEditingExistingVless = isEditing && profile?.isVless() == true,
+                        onChange = { form = it },
                     )
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "Transport",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TunSshColors.TextMuted,
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            VLESS_NETWORKS.forEach { net ->
-                                FilterChip(
-                                    selected = vlessNetwork == net,
-                                    onClick = { vlessNetwork = net },
-                                    label = { Text(net) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = TunSshColors.AccentBlue.copy(alpha = 0.2f),
-                                        selectedLabelColor = TunSshColors.AccentBlue,
-                                    ),
-                                )
-                            }
-                        }
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "Security",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TunSshColors.TextMuted,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            VLESS_SECURITIES.forEach { sec ->
-                                FilterChip(
-                                    selected = vlessSecurity == sec,
-                                    onClick = {
-                                        vlessSecurity = sec
-                                        errorText = null
-                                    },
-                                    label = { Text(sec) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = TunSshColors.AccentBlue.copy(alpha = 0.2f),
-                                        selectedLabelColor = TunSshColors.AccentBlue,
-                                    ),
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
-                    }
-
-                    if (vlessNetwork == "tcp") {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedTextField(
-                                value = vlessFlow,
-                                onValueChange = { vlessFlow = it },
-                                label = { Text("Flow (Optional)") },
-                                placeholder = { Text("xtls-rprx-vision") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilterChip(
-                                    selected = vlessFlow.isBlank(),
-                                    onClick = { vlessFlow = "" },
-                                    label = { Text("none") },
-                                )
-                                FilterChip(
-                                    selected = vlessFlow == "xtls-rprx-vision",
-                                    onClick = { vlessFlow = "xtls-rprx-vision" },
-                                    label = { Text("xtls-rprx-vision") },
-                                )
-                            }
-                        }
-                    }
-
-                    if (vlessNetwork in setOf("ws", "httpupgrade", "xhttp")) {
-                        OutlinedTextField(
-                            value = vlessHost,
-                            onValueChange = { vlessHost = it },
-                            label = { Text("Host Header (Optional)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = vlessPath,
-                            onValueChange = { vlessPath = it },
-                            label = { Text("Path (Optional)") },
-                            placeholder = { Text("/") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (vlessNetwork == "xhttp") {
-                            OutlinedTextField(
-                                value = vlessMode,
-                                onValueChange = { vlessMode = it },
-                                label = { Text("XHTTP Mode (Optional)") },
-                                placeholder = { Text("auto, packet-up, stream-up, stream-one") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
-
-                    if (vlessNetwork == "grpc") {
-                        OutlinedTextField(
-                            value = vlessServiceName,
-                            onValueChange = { vlessServiceName = it },
-                            label = { Text("gRPC Service Name") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-
-                    if (vlessSecurity == "reality") {
-                        OutlinedTextField(
-                            value = vlessSni,
-                            onValueChange = {
-                                vlessSni = it
-                                errorText = null
-                            },
-                            label = { Text("SNI (Server Name)") },
-                            placeholder = { Text("www.microsoft.com") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = vlessFingerprint,
-                            onValueChange = { vlessFingerprint = it },
-                            label = { Text("Fingerprint") },
-                            placeholder = { Text("chrome") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = vlessPublicKey,
-                            onValueChange = {
-                                vlessPublicKey = it
-                                errorText = null
-                            },
-                            label = { Text("Reality Public Key (pbk)") },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = vlessShortId,
-                            onValueChange = { vlessShortId = it },
-                            label = { Text("Short ID (sid, Optional)") },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = vlessSpiderX,
-                            onValueChange = { vlessSpiderX = it },
-                            label = { Text("SpiderX (spx, Optional)") },
-                            placeholder = { Text("/") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    } else if (vlessSecurity == "tls") {
-                        OutlinedTextField(
-                            value = vlessSni,
-                            onValueChange = { vlessSni = it },
-                            label = { Text("SNI (Optional)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = vlessFingerprint,
-                            onValueChange = { vlessFingerprint = it },
-                            label = { Text("Fingerprint (Optional)") },
-                            placeholder = { Text("chrome") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = vlessAlpnCsv,
-                            onValueChange = { vlessAlpnCsv = it },
-                            label = { Text("ALPN (comma-separated, Optional)") },
-                            placeholder = { Text("h2,http/1.1") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Surface(
-                            color = TunSshColors.BgInset,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Allow Insecure TLS",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = TunSshColors.TextPrimary,
-                                    )
-                                    Text(
-                                        text = "Skip server certificate verification (not recommended)",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = TunSshColors.TextMuted,
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Switch(
-                                    checked = vlessAllowInsecure,
-                                    onCheckedChange = { vlessAllowInsecure = it },
-                                )
-                            }
-                        }
-                    }
-
-                    Surface(
-                        color = TunSshColors.BgInset,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Enable UDP Forwarding",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = TunSshColors.TextPrimary,
-                                )
-                                Text(
-                                    text = "Forward non-DNS UDP traffic over VLESS (QUIC/443 auto-rejected on Vision & XHTTP)",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TunSshColors.TextMuted,
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Switch(
-                                checked = vlessEnableUdp,
-                                onCheckedChange = { vlessEnableUdp = it },
-                            )
-                        }
-                    }
                 } else {
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = {
-                            username = it
-                            errorText = null
-                        },
-                        label = { Text("Username") },
-                        placeholder = { Text("root") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                    SshFieldsSection(
+                        form = form,
+                        isEditingExistingSsh = isEditing && profile?.isVless() == false,
+                        isEditingExistingKey = isEditing && profile?.isVless() == false && profile.authType == AuthType.KEY,
+                        onRequestPickPemFile = onRequestPickPemFile,
+                        onChange = { form = it },
                     )
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "Authentication",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TunSshColors.TextMuted,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            FilterChip(
-                                selected = authType == AuthType.PASSWORD,
-                                onClick = { authType = AuthType.PASSWORD },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Lock,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                },
-                                label = { Text("Password") },
-                                modifier = Modifier.weight(1f),
-                            )
-                            FilterChip(
-                                selected = authType == AuthType.KEY,
-                                onClick = { authType = AuthType.KEY },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Key,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                },
-                                label = { Text("Private Key") },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-
-                    if (authType == AuthType.PASSWORD) {
-                        OutlinedTextField(
-                            value = password,
-                            onValueChange = { password = it },
-                            label = { Text("SSH Password") },
-                            placeholder = {
-                                Text(
-                                    if (isEditing && profile?.isVless() == false) {
-                                        "Leave blank to keep saved password"
-                                    } else {
-                                        "Enter password"
-                                    },
-                                )
-                            },
-                            singleLine = true,
-                            visualTransformation = if (showPassword) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            trailingIcon = {
-                                IconButton(onClick = { showPassword = !showPassword }) {
-                                    Icon(
-                                        imageVector = if (showPassword) {
-                                            Icons.Rounded.VisibilityOff
-                                        } else {
-                                            Icons.Rounded.Visibility
-                                        },
-                                        contentDescription = "Toggle password visibility",
-                                    )
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    } else {
-                        OutlinedButton(
-                            onClick = onRequestPickPemFile,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.UploadFile,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Import .pem / OpenSSH Key File")
-                        }
-
-                        OutlinedTextField(
-                            value = privateKey,
-                            onValueChange = { privateKey = it },
-                            label = { Text("Private Key (PEM / OpenSSH)") },
-                            placeholder = {
-                                Text(
-                                    if (isEditing && profile?.isVless() == false && profile.authType == AuthType.KEY) {
-                                        "Leave blank to keep saved private key"
-                                    } else {
-                                        "-----BEGIN OPENSSH PRIVATE KEY-----"
-                                    },
-                                )
-                            },
-                            minLines = 3,
-                            maxLines = 5,
-                            textStyle = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-
-                        OutlinedTextField(
-                            value = keyPassphrase,
-                            onValueChange = { keyPassphrase = it },
-                            label = { Text("Key Passphrase (Optional)") },
-                            placeholder = {
-                                Text(
-                                    if (isEditing && profile?.isVless() == false && profile.authType == AuthType.KEY) {
-                                        "Leave blank to keep existing passphrase"
-                                    } else {
-                                        "Empty if key is unencrypted"
-                                    },
-                                )
-                            },
-                            singleLine = true,
-                            visualTransformation = if (showPassphrase) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            trailingIcon = {
-                                IconButton(onClick = { showPassphrase = !showPassphrase }) {
-                                    Icon(
-                                        imageVector = if (showPassphrase) {
-                                            Icons.Rounded.VisibilityOff
-                                        } else {
-                                            Icons.Rounded.Visibility
-                                        },
-                                        contentDescription = "Toggle passphrase visibility",
-                                    )
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
                 }
 
-                Surface(
-                    color = TunSshColors.BgInset,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Bypass Iran & LAN",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = TunSshColors.TextPrimary,
-                            )
-                            Text(
-                                text = "Keep domestic Iranian sites & local network direct",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TunSshColors.TextMuted,
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Switch(
-                            checked = bypassIranLan,
-                            onCheckedChange = { bypassIranLan = it },
-                        )
-                    }
+                BypassIranLanRow(
+                    checked = form.bypassIranLan,
+                    onCheckedChange = { form = form.copy(bypassIranLan = it) },
+                )
+
+                val pinned = profile?.pinnedHostKey
+                if (!form.isVless && profile != null && pinned != null) {
+                    PinnedHostKeyCard(
+                        pin = pinned,
+                        onClear = { onClearHostKey(profile.id) },
+                    )
                 }
 
-                if (!isVless && profile?.pinnedHostKey != null) {
-                    Surface(
-                        color = TunSshColors.BgInset,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Row(
-                                modifier = Modifier.weight(1f),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.VerifiedUser,
-                                    contentDescription = null,
-                                    tint = TunSshColors.ConnectedGreen,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Column {
-                                    Text(
-                                        text = "Pinned Host Key (${profile.pinnedHostKey.algorithm})",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = TunSshColors.TextPrimary,
-                                    )
-                                    Text(
-                                        text = profile.pinnedHostKey.sha256,
-                                        style = MaterialTheme.typography.bodySmall.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                        ),
-                                        color = TunSshColors.TextMuted,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                            TextButton(onClick = { onClearHostKey(profile.id) }) {
-                                Text("Clear", color = TunSshColors.WarningAmber)
-                            }
-                        }
-                    }
-                }
-
-                if (errorText != null) {
+                form.errorText?.let { err ->
                     Text(
-                        text = errorText!!,
+                        text = err,
                         style = MaterialTheme.typography.bodySmall,
                         color = TunSshColors.ErrorRed,
                     )
@@ -887,96 +324,9 @@ fun ProfileDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val trimmedHost = host.trim()
-                    val parsedPort = portText.toIntOrNull()
-                    if (isVless) {
-                        val uuidTrimmed = vlessUuid.trim()
-                        val needsUuid = !isEditing || profile?.isVless() != true
-                        when {
-                            trimmedHost.isEmpty() -> errorText = "Server host is required."
-                            parsedPort == null || parsedPort !in 1..65535 -> {
-                                errorText = "Port must be between 1 and 65535."
-                            }
-                            needsUuid && uuidTrimmed.isEmpty() -> {
-                                errorText = "VLESS UUID is required."
-                            }
-                            vlessSecurity == "reality" && vlessPublicKey.isBlank() -> {
-                                errorText = "Reality public key (pbk) is required."
-                            }
-                            vlessSecurity == "reality" && vlessSni.isBlank() -> {
-                                errorText = "SNI is required for Reality."
-                            }
-                            else -> {
-                                val alpnList = vlessAlpnCsv
-                                    .split(",")
-                                    .map { it.trim() }
-                                    .filter { it.isNotEmpty() }
-                                val cfg = VlessConfigDTO(
-                                    flow = if (vlessNetwork == "tcp") vlessFlow.trim() else "",
-                                    encryption = vlessEncryption.trim().ifBlank { "none" },
-                                    network = vlessNetwork,
-                                    security = vlessSecurity,
-                                    sni = vlessSni.trim(),
-                                    fingerprint = vlessFingerprint.trim(),
-                                    publicKey = vlessPublicKey.trim(),
-                                    shortId = vlessShortId.trim(),
-                                    spiderX = vlessSpiderX.trim(),
-                                    alpn = alpnList,
-                                    host = vlessHost.trim(),
-                                    path = vlessPath.trim(),
-                                    serviceName = vlessServiceName.trim(),
-                                    mode = vlessMode.trim(),
-                                    allowInsecure = vlessAllowInsecure,
-                                    enableUdp = vlessEnableUdp,
-                                )
-                                onSave(
-                                    profile?.id,
-                                    name.trim().ifBlank { "$trimmedHost:$parsedPort" },
-                                    trimmedHost,
-                                    parsedPort,
-                                    "",
-                                    AuthType.PASSWORD,
-                                    "",
-                                    "",
-                                    "",
-                                    bypassIranLan,
-                                    TunnelProtocol.VLESS,
-                                    uuidTrimmed,
-                                    cfg,
-                                )
-                            }
-                        }
-                    } else {
-                        val trimmedUser = username.trim()
-                        when {
-                            trimmedHost.isEmpty() -> errorText = "Server host is required."
-                            parsedPort == null || parsedPort !in 1..65535 -> {
-                                errorText = "Port must be between 1 and 65535."
-                            }
-                            trimmedUser.isEmpty() -> errorText = "Username is required."
-                            authType == AuthType.KEY &&
-                                privateKey.isBlank() &&
-                                (!isEditing || profile?.isVless() == true || profile?.authType != AuthType.KEY) -> {
-                                errorText = "Paste or import a PEM/OpenSSH private key."
-                            }
-                            else -> {
-                                onSave(
-                                    profile?.id,
-                                    name.trim().ifBlank { "$trimmedHost:$parsedPort" },
-                                    trimmedHost,
-                                    parsedPort,
-                                    trimmedUser,
-                                    authType,
-                                    password,
-                                    privateKey,
-                                    keyPassphrase,
-                                    bypassIranLan,
-                                    TunnelProtocol.SSH,
-                                    "",
-                                    null,
-                                )
-                            }
-                        }
+                    val error = validateAndSubmitProfile(form, profile, onSave)
+                    if (error != null) {
+                        form = form.copy(errorText = error)
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = TunSshColors.AccentBlue),
@@ -990,4 +340,708 @@ fun ProfileDialog(
             }
         },
     )
+}
+
+private fun validateAndSubmitProfile(
+    form: ProfileFormState,
+    profile: Profile?,
+    onSave: (
+        existingId: String?,
+        name: String,
+        host: String,
+        port: Int,
+        username: String,
+        authType: String,
+        password: String,
+        privateKey: String,
+        keyPassphrase: String,
+        bypassIranLan: Boolean,
+        protocol: String,
+        vlessUuid: String,
+        vlessConfig: VlessConfigDTO?,
+    ) -> Unit,
+): String? {
+    val isEditing = profile != null
+    val trimmedHost = form.host.trim()
+    val parsedPort = form.portText.toIntOrNull()
+    if (trimmedHost.isEmpty()) return "Server host is required."
+    if (parsedPort == null || parsedPort !in 1..65535) return "Port must be between 1 and 65535."
+
+    val resolvedName = form.name.trim().ifBlank { "$trimmedHost:$parsedPort" }
+    if (form.isVless) {
+        val uuidTrimmed = form.vlessUuid.trim()
+        val needsUuid = !isEditing || profile?.isVless() != true
+        if (needsUuid && uuidTrimmed.isEmpty()) return "VLESS UUID is required."
+        if (form.vlessSecurity == "reality" && form.vlessPublicKey.isBlank()) {
+            return "Reality public key (pbk) is required."
+        }
+        if (form.vlessSecurity == "reality" && form.vlessSni.isBlank()) {
+            return "SNI is required for Reality."
+        }
+        onSave(
+            profile?.id,
+            resolvedName,
+            trimmedHost,
+            parsedPort,
+            "",
+            AuthType.PASSWORD,
+            "",
+            "",
+            "",
+            form.bypassIranLan,
+            TunnelProtocol.VLESS,
+            uuidTrimmed,
+            form.toVlessConfig(),
+        )
+        return null
+    }
+
+    val trimmedUser = form.username.trim()
+    if (trimmedUser.isEmpty()) return "Username is required."
+    val needsKey = form.authType == AuthType.KEY &&
+        form.privateKey.isBlank() &&
+        (!isEditing || profile?.isVless() == true || profile?.authType != AuthType.KEY)
+    if (needsKey) return "Paste or import a PEM/OpenSSH private key."
+
+    onSave(
+        profile?.id,
+        resolvedName,
+        trimmedHost,
+        parsedPort,
+        trimmedUser,
+        form.authType,
+        form.password,
+        form.privateKey,
+        form.keyPassphrase,
+        form.bypassIranLan,
+        TunnelProtocol.SSH,
+        "",
+        null,
+    )
+    return null
+}
+
+@Composable
+private fun ProfileProtocolSelector(
+    isVless: Boolean,
+    onSelectSsh: () -> Unit,
+    onSelectVless: () -> Unit,
+) {
+    val chipColors = FilterChipDefaults.filterChipColors(
+        selectedContainerColor = TunSshColors.AccentBlue.copy(alpha = 0.2f),
+        selectedLabelColor = TunSshColors.AccentBlue,
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "Protocol",
+            style = MaterialTheme.typography.labelMedium,
+            color = TunSshColors.TextMuted,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilterChip(
+                selected = !isVless,
+                onClick = onSelectSsh,
+                label = { Text("SSH") },
+                colors = chipColors,
+                modifier = Modifier.weight(1f),
+            )
+            FilterChip(
+                selected = isVless,
+                onClick = onSelectVless,
+                label = { Text("VLESS") },
+                colors = chipColors,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun VlessQuickPasteCard(
+    uriInput: String,
+    status: String?,
+    busy: Boolean,
+    onUriChange: (String) -> Unit,
+    onParseClick: () -> Unit,
+) {
+    Surface(
+        color = TunSshColors.BgInset,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = uriInput,
+                onValueChange = onUriChange,
+                label = { Text("Quick Paste vless:// URI") },
+                placeholder = { Text("vless://uuid@host:443?...") },
+                minLines = 2,
+                maxLines = 3,
+                textStyle = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = status.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (status?.startsWith("Parsed") == true) {
+                        TunSshColors.ConnectedGreen
+                    } else {
+                        TunSshColors.ErrorRed
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                FilledTonalButton(
+                    enabled = !busy && uriInput.isNotBlank(),
+                    onClick = onParseClick,
+                ) {
+                    Text(if (busy) "Parsing..." else "Parse URI")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CommonEndpointFields(
+    form: ProfileFormState,
+    onChange: (ProfileFormState) -> Unit,
+) {
+    val chipColors = FilterChipDefaults.filterChipColors(
+        selectedContainerColor = TunSshColors.AccentBlue.copy(alpha = 0.2f),
+        selectedLabelColor = TunSshColors.AccentBlue,
+    )
+    OutlinedTextField(
+        value = form.name,
+        onValueChange = { onChange(form.copy(name = it)) },
+        label = { Text("Profile Name") },
+        placeholder = { Text(if (form.isVless) "e.g. Paris Reality" else "e.g. Germany VPS") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    OutlinedTextField(
+        value = form.host,
+        onValueChange = { onChange(form.copy(host = it, errorText = null)) },
+        label = { Text("Server Host or IP") },
+        placeholder = { Text("vpn.example.com") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedTextField(
+            value = form.portText,
+            onValueChange = { next ->
+                if (next.length <= 5 && next.all { it.isDigit() }) {
+                    onChange(form.copy(portText = next, errorText = null))
+                }
+            },
+            label = { Text(if (form.isVless) "VLESS Port" else "SSH Port") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            QUICK_PORTS.forEach { qp ->
+                FilterChip(
+                    selected = form.portText == qp.toString(),
+                    onClick = { onChange(form.copy(portText = qp.toString())) },
+                    label = { Text(":$qp") },
+                    colors = chipColors,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VlessFieldsSection(
+    form: ProfileFormState,
+    isEditingExistingVless: Boolean,
+    onChange: (ProfileFormState) -> Unit,
+) {
+    val chipColors = FilterChipDefaults.filterChipColors(
+        selectedContainerColor = TunSshColors.AccentBlue.copy(alpha = 0.2f),
+        selectedLabelColor = TunSshColors.AccentBlue,
+    )
+
+    OutlinedTextField(
+        value = form.vlessUuid,
+        onValueChange = { onChange(form.copy(vlessUuid = it, errorText = null)) },
+        label = { Text("UUID") },
+        placeholder = {
+            Text(
+                if (isEditingExistingVless) {
+                    "Leave blank to keep saved UUID"
+                } else {
+                    "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                },
+            )
+        },
+        singleLine = true,
+        visualTransformation = if (form.showVlessUuid) {
+            VisualTransformation.None
+        } else {
+            PasswordVisualTransformation()
+        },
+        trailingIcon = {
+            IconButton(onClick = { onChange(form.copy(showVlessUuid = !form.showVlessUuid)) }) {
+                Icon(
+                    imageVector = if (form.showVlessUuid) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                    contentDescription = "Toggle UUID visibility",
+                )
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Transport", style = MaterialTheme.typography.labelMedium, color = TunSshColors.TextMuted)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            VLESS_NETWORKS.forEach { net ->
+                FilterChip(
+                    selected = form.vlessNetwork == net,
+                    onClick = { onChange(form.copy(vlessNetwork = net)) },
+                    label = { Text(net) },
+                    colors = chipColors,
+                )
+            }
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Security", style = MaterialTheme.typography.labelMedium, color = TunSshColors.TextMuted)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            VLESS_SECURITIES.forEach { sec ->
+                FilterChip(
+                    selected = form.vlessSecurity == sec,
+                    onClick = { onChange(form.copy(vlessSecurity = sec, errorText = null)) },
+                    label = { Text(sec) },
+                    colors = chipColors,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+
+    VlessTransportFields(form = form, onChange = onChange)
+    VlessSecurityFields(form = form, onChange = onChange)
+
+    Surface(
+        color = TunSshColors.BgInset,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Enable UDP Forwarding", style = MaterialTheme.typography.bodyMedium, color = TunSshColors.TextPrimary)
+                Text(
+                    "Forward non-DNS UDP traffic over VLESS (QUIC/443 auto-rejected on Vision & XHTTP)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TunSshColors.TextMuted,
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Switch(
+                checked = form.vlessEnableUdp,
+                onCheckedChange = { onChange(form.copy(vlessEnableUdp = it)) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun VlessTransportFields(
+    form: ProfileFormState,
+    onChange: (ProfileFormState) -> Unit,
+) {
+    when (form.vlessNetwork) {
+        "tcp" -> {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    value = form.vlessFlow,
+                    onValueChange = { onChange(form.copy(vlessFlow = it)) },
+                    label = { Text("Flow (Optional)") },
+                    placeholder = { Text("xtls-rprx-vision") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = form.vlessFlow.isBlank(),
+                        onClick = { onChange(form.copy(vlessFlow = "")) },
+                        label = { Text("none") },
+                    )
+                    FilterChip(
+                        selected = form.vlessFlow == "xtls-rprx-vision",
+                        onClick = { onChange(form.copy(vlessFlow = "xtls-rprx-vision")) },
+                        label = { Text("xtls-rprx-vision") },
+                    )
+                }
+            }
+        }
+        "ws", "httpupgrade", "xhttp" -> {
+            OutlinedTextField(
+                value = form.vlessHost,
+                onValueChange = { onChange(form.copy(vlessHost = it)) },
+                label = { Text("Host Header (Optional)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = form.vlessPath,
+                onValueChange = { onChange(form.copy(vlessPath = it)) },
+                label = { Text("Path (Optional)") },
+                placeholder = { Text("/") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (form.vlessNetwork == "xhttp") {
+                OutlinedTextField(
+                    value = form.vlessMode,
+                    onValueChange = { onChange(form.copy(vlessMode = it)) },
+                    label = { Text("XHTTP Mode (Optional)") },
+                    placeholder = { Text("auto, packet-up, stream-up, stream-one") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+        "grpc" -> {
+            OutlinedTextField(
+                value = form.vlessServiceName,
+                onValueChange = { onChange(form.copy(vlessServiceName = it)) },
+                label = { Text("gRPC Service Name") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun VlessSecurityFields(
+    form: ProfileFormState,
+    onChange: (ProfileFormState) -> Unit,
+) {
+    when (form.vlessSecurity) {
+        "reality" -> {
+            OutlinedTextField(
+                value = form.vlessSni,
+                onValueChange = { onChange(form.copy(vlessSni = it, errorText = null)) },
+                label = { Text("SNI (Server Name)") },
+                placeholder = { Text("www.microsoft.com") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = form.vlessFingerprint,
+                onValueChange = { onChange(form.copy(vlessFingerprint = it)) },
+                label = { Text("Fingerprint") },
+                placeholder = { Text("chrome") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = form.vlessPublicKey,
+                onValueChange = { onChange(form.copy(vlessPublicKey = it, errorText = null)) },
+                label = { Text("Reality Public Key (pbk)") },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = form.vlessShortId,
+                onValueChange = { onChange(form.copy(vlessShortId = it)) },
+                label = { Text("Short ID (sid, Optional)") },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = form.vlessSpiderX,
+                onValueChange = { onChange(form.copy(vlessSpiderX = it)) },
+                label = { Text("SpiderX (spx, Optional)") },
+                placeholder = { Text("/") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        "tls" -> {
+            OutlinedTextField(
+                value = form.vlessSni,
+                onValueChange = { onChange(form.copy(vlessSni = it)) },
+                label = { Text("SNI (Optional)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = form.vlessFingerprint,
+                onValueChange = { onChange(form.copy(vlessFingerprint = it)) },
+                label = { Text("Fingerprint (Optional)") },
+                placeholder = { Text("chrome") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = form.vlessAlpnCsv,
+                onValueChange = { onChange(form.copy(vlessAlpnCsv = it)) },
+                label = { Text("ALPN (comma-separated, Optional)") },
+                placeholder = { Text("h2,http/1.1") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Surface(
+                color = TunSshColors.BgInset,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Allow Insecure TLS", style = MaterialTheme.typography.bodyMedium, color = TunSshColors.TextPrimary)
+                        Text(
+                            "Skip server certificate verification (not recommended)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TunSshColors.TextMuted,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = form.vlessAllowInsecure,
+                        onCheckedChange = { onChange(form.copy(vlessAllowInsecure = it)) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SshFieldsSection(
+    form: ProfileFormState,
+    isEditingExistingSsh: Boolean,
+    isEditingExistingKey: Boolean,
+    onRequestPickPemFile: () -> Unit,
+    onChange: (ProfileFormState) -> Unit,
+) {
+    OutlinedTextField(
+        value = form.username,
+        onValueChange = { onChange(form.copy(username = it, errorText = null)) },
+        label = { Text("Username") },
+        placeholder = { Text("root") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Authentication", style = MaterialTheme.typography.labelMedium, color = TunSshColors.TextMuted)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilterChip(
+                selected = form.authType == AuthType.PASSWORD,
+                onClick = { onChange(form.copy(authType = AuthType.PASSWORD)) },
+                leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                label = { Text("Password") },
+                modifier = Modifier.weight(1f),
+            )
+            FilterChip(
+                selected = form.authType == AuthType.KEY,
+                onClick = { onChange(form.copy(authType = AuthType.KEY)) },
+                leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                label = { Text("Private Key") },
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+
+    if (form.authType == AuthType.PASSWORD) {
+        OutlinedTextField(
+            value = form.password,
+            onValueChange = { onChange(form.copy(password = it)) },
+            label = { Text("SSH Password") },
+            placeholder = {
+                Text(if (isEditingExistingSsh) "Leave blank to keep saved password" else "Enter password")
+            },
+            singleLine = true,
+            visualTransformation = if (form.showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                IconButton(onClick = { onChange(form.copy(showPassword = !form.showPassword)) }) {
+                    Icon(
+                        imageVector = if (form.showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = "Toggle password visibility",
+                    )
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+    } else {
+        OutlinedButton(onClick = onRequestPickPemFile, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Import .pem / OpenSSH Key File")
+        }
+
+        OutlinedTextField(
+            value = form.privateKey,
+            onValueChange = { onChange(form.copy(privateKey = it)) },
+            label = { Text("Private Key (PEM / OpenSSH)") },
+            placeholder = {
+                Text(
+                    if (isEditingExistingKey) {
+                        "Leave blank to keep saved private key"
+                    } else {
+                        "-----BEGIN OPENSSH PRIVATE KEY-----"
+                    },
+                )
+            },
+            minLines = 3,
+            maxLines = 5,
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        OutlinedTextField(
+            value = form.keyPassphrase,
+            onValueChange = { onChange(form.copy(keyPassphrase = it)) },
+            label = { Text("Key Passphrase (Optional)") },
+            placeholder = {
+                Text(
+                    if (isEditingExistingKey) {
+                        "Leave blank to keep existing passphrase"
+                    } else {
+                        "Empty if key is unencrypted"
+                    },
+                )
+            },
+            singleLine = true,
+            visualTransformation = if (form.showPassphrase) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                IconButton(onClick = { onChange(form.copy(showPassphrase = !form.showPassphrase)) }) {
+                    Icon(
+                        imageVector = if (form.showPassphrase) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = "Toggle passphrase visibility",
+                    )
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun BypassIranLanRow(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Surface(
+        color = TunSshColors.BgInset,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Bypass Iran & LAN", style = MaterialTheme.typography.bodyMedium, color = TunSshColors.TextPrimary)
+                Text(
+                    "Keep domestic Iranian sites & local network direct",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TunSshColors.TextMuted,
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Switch(checked = checked, onCheckedChange = onCheckedChange)
+        }
+    }
+}
+
+@Composable
+private fun PinnedHostKeyCard(
+    pin: HostKeyPinDTO,
+    onClear: () -> Unit,
+) {
+    Surface(
+        color = TunSshColors.BgInset,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.VerifiedUser,
+                    contentDescription = null,
+                    tint = TunSshColors.ConnectedGreen,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column {
+                    Text(
+                        text = "Pinned Host Key (${pin.algorithm})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TunSshColors.TextPrimary,
+                    )
+                    Text(
+                        text = pin.sha256,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = TunSshColors.TextMuted,
+                        maxLines = 1,
+                    )
+                }
+            }
+            TextButton(onClick = onClear) {
+                Text("Clear", color = TunSshColors.WarningAmber)
+            }
+        }
+    }
 }

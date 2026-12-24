@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,9 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/AlirezaDelkhahi/tunssh/internal/crypto"
+	"github.com/AlirezaDelkhahi/tunssh/internal/profile"
+	"github.com/AlirezaDelkhahi/tunssh/internal/splitroute"
+	"github.com/AlirezaDelkhahi/tunssh/internal/vless"
 )
 
 type recordingListener struct {
@@ -240,6 +244,7 @@ func TestGomobileExportSurface(t *testing.T) {
 		"InspectShareLink": true,
 		"DecodeShareLink":  true,
 		"EncodeShareLink":  true,
+		"ParseVlessUri":    true,
 	}
 	allowedReceivers := map[string]bool{
 		"Engine": true,
@@ -890,5 +895,189 @@ func TestResolvePeerIP_FallsBackPastBlackholeUDPServer(t *testing.T) {
 	}
 	if noopProtector.calls.Load() < 2 {
 		t.Fatalf("expected SocketProtector.Protect to be called for blackhole and live DNS attempts, got %d", noopProtector.calls.Load())
+	}
+}
+
+func TestBuildVpnPlan_IPv6IncludesDNSIPv6(t *testing.T) {
+	rawWithV6, err := BuildVpnPlan(true, true, 0)
+	if err != nil {
+		t.Fatalf("BuildVpnPlan(ipv6=true) failed: %v", err)
+	}
+	var planV6 vpnPlanDTO
+	if err := json.Unmarshal([]byte(rawWithV6), &planV6); err != nil {
+		t.Fatalf("unmarshal planV6 failed: %v", err)
+	}
+	if planV6.DNSIPv6 != splitroute.TUNDNSServer6 {
+		t.Fatalf("planV6.DNSIPv6 = %q, want %q", planV6.DNSIPv6, splitroute.TUNDNSServer6)
+	}
+	if planV6.DNSIPv4 != splitroute.TUNDNSServer {
+		t.Fatalf("planV6.DNSIPv4 = %q, want %q", planV6.DNSIPv4, splitroute.TUNDNSServer)
+	}
+
+	rawNoV6, err := BuildVpnPlan(true, false, 0)
+	if err != nil {
+		t.Fatalf("BuildVpnPlan(ipv6=false) failed: %v", err)
+	}
+	var planV4 vpnPlanDTO
+	if err := json.Unmarshal([]byte(rawNoV6), &planV4); err != nil {
+		t.Fatalf("unmarshal planV4 failed: %v", err)
+	}
+	if planV4.DNSIPv6 != "" {
+		t.Fatalf("planV4.DNSIPv6 = %q, want empty", planV4.DNSIPv6)
+	}
+}
+
+func TestVlessShareLinkRoundTripAndParseUri(t *testing.T) {
+	validUUID := "11111111-2222-4333-8444-555555555555"
+	validPBK := base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("a", 32)))
+
+	cases := []struct {
+		name         string
+		uri          string
+		wantName     string
+		wantNetwork  string
+		wantBlock443 bool
+		wantFlow     string
+		wantPath     string
+	}{
+		{
+			name:         "tcp_reality_vision",
+			uri:          "vless://" + validUUID + "@203.0.113.10:443?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=" + validPBK + "&sid=01ab23cd&spx=%2F&type=tcp&flow=xtls-rprx-vision#Paris-Reality",
+			wantName:     "Paris-Reality",
+			wantNetwork:  "tcp",
+			wantFlow:     "xtls-rprx-vision",
+			wantBlock443: true,
+		},
+		{
+			name:         "xhttp_reality",
+			uri:          "vless://" + validUUID + "@203.0.113.11:443?encryption=none&security=reality&sni=www.asus.com&fp=chrome&pbk=" + validPBK + "&sid=abcd1234&type=xhttp&host=cdn.example.com&path=%2Fxhttp&mode=auto#NL-XHTTP",
+			wantName:     "NL-XHTTP",
+			wantNetwork:  "xhttp",
+			wantPath:     "/xhttp",
+			wantBlock443: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsedJSON, err := ParseVlessUri(tc.uri)
+			if err != nil {
+				t.Fatalf("ParseVlessUri failed: %v", err)
+			}
+			var parsed parsedVlessDTO
+			if err := json.Unmarshal([]byte(parsedJSON), &parsed); err != nil {
+				t.Fatalf("unmarshal ParseVlessUri result: %v", err)
+			}
+			if parsed.Name != tc.wantName || parsed.VLESSUUID != validUUID || parsed.VLESS.Network != tc.wantNetwork {
+				t.Fatalf("unexpected ParseVlessUri result: %+v", parsed)
+			}
+			if got := vless.ShouldBlockUDP443(parsed.VLESS); got != tc.wantBlock443 {
+				t.Fatalf("ShouldBlockUDP443 = %v, want %v", got, tc.wantBlock443)
+			}
+
+			metaJSON, err := InspectShareLink(tc.uri)
+			if err != nil {
+				t.Fatalf("InspectShareLink failed: %v", err)
+			}
+			var meta shareLinkMetaDTO
+			if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
+				t.Fatalf("unmarshal meta: %v", err)
+			}
+			if meta.Version != 1 || meta.Mode != "plain" || meta.Protocol != string(profile.ProtocolVLESS) || meta.Name != tc.wantName || meta.Port != 443 {
+				t.Fatalf("unexpected InspectShareLink meta: %+v", meta)
+			}
+
+			if _, err := DecodeShareLink(tc.uri, "", false); !errors.Is(err, crypto.ErrPlainShareNotAllowed) {
+				t.Fatalf("DecodeShareLink(allowPlain=false) err = %v, want ErrPlainShareNotAllowed", err)
+			}
+
+			decodedJSON, err := DecodeShareLink(tc.uri, "", true)
+			if err != nil {
+				t.Fatalf("DecodeShareLink(allowPlain=true) failed: %v", err)
+			}
+			var payload sharePayloadDTO
+			if err := json.Unmarshal([]byte(decodedJSON), &payload); err != nil {
+				t.Fatalf("unmarshal payload: %v", err)
+			}
+			if payload.Protocol != string(profile.ProtocolVLESS) || payload.Mode != "plain" || payload.VLESSUUID != validUUID || payload.VLESS == nil {
+				t.Fatalf("unexpected decoded payload: %+v", payload)
+			}
+			if payload.VLESS.Flow != tc.wantFlow || payload.VLESS.Path != tc.wantPath {
+				t.Fatalf("unexpected VLESS transport fields: %+v", payload.VLESS)
+			}
+
+			if _, err := EncodeShareLink(decodedJSON, "", false); !errors.Is(err, crypto.ErrPlainShareNotAllowed) {
+				t.Fatalf("EncodeShareLink(allowPlain=false) err = %v, want ErrPlainShareNotAllowed", err)
+			}
+			reencoded, err := EncodeShareLink(decodedJSON, "", true)
+			if err != nil {
+				t.Fatalf("EncodeShareLink(allowPlain=true) failed: %v", err)
+			}
+			if !strings.HasPrefix(reencoded, "vless://"+validUUID+"@") {
+				t.Fatalf("unexpected re-encoded URI: %q", reencoded)
+			}
+		})
+	}
+}
+
+func TestSecretScrubber_RedactsVlessURIAndUUID(t *testing.T) {
+	uuidSecret := "9f111111-2222-4333-8444-5555555555aa"
+	scrubber := newSecretScrubber()
+	scrubber.setSecrets([]string{uuidSecret})
+
+	raw := "failed dialing vless://" + uuidSecret + "@203.0.113.1:443?security=reality&pbk=secret#test with uuid=" + uuidSecret
+	scrubbed := scrubber.scrub(raw)
+	if strings.Contains(scrubbed, uuidSecret) {
+		t.Fatalf("scrubbed text leaked VLESS UUID: %s", scrubbed)
+	}
+	if strings.Contains(scrubbed, "pbk=secret") {
+		t.Fatalf("scrubbed text leaked VLESS URI query params: %s", scrubbed)
+	}
+	if !strings.Contains(scrubbed, "vless://"+redactedPlaceholder) {
+		t.Fatalf("expected vless://[REDACTED] placeholder, got: %s", scrubbed)
+	}
+}
+
+func TestEngine_ConnectVlessValidationAndBlockUDP443(t *testing.T) {
+	eng := NewEngine(&recordingListener{})
+	var initial statusDTO
+	if err := json.Unmarshal([]byte(eng.StatusJson()), &initial); err != nil {
+		t.Fatalf("unmarshal initial status: %v", err)
+	}
+	if initial.Protocol != string(profile.ProtocolSSH) {
+		t.Fatalf("initial status protocol = %q, want ssh", initial.Protocol)
+	}
+
+	missingUUID, _ := json.Marshal(connectConfigDTO{
+		Protocol: "vless",
+		Host:     "203.0.113.10",
+		Port:     443,
+		VLESS:    &profile.VLESSConfig{Network: "tcp", Security: "reality", EnableUDP: true},
+	})
+	if err := eng.Connect(string(missingUUID), nil); err == nil {
+		t.Fatal("expected missing vless_uuid to fail")
+	}
+
+	missingCfg, _ := json.Marshal(connectConfigDTO{
+		Protocol:  "vless",
+		Host:      "203.0.113.10",
+		Port:      443,
+		VLESSUUID: "11111111-2222-4333-8444-555555555555",
+	})
+	if err := eng.Connect(string(missingCfg), nil); err == nil {
+		t.Fatal("expected missing vless config to fail")
+	}
+
+	unknownProto, _ := json.Marshal(connectConfigDTO{
+		Protocol: "wireguard",
+		Host:     "203.0.113.10",
+		Port:     51820,
+	})
+	if err := eng.Connect(string(unknownProto), nil); err == nil {
+		t.Fatal("expected unsupported protocol to fail")
+	}
+
+	if err := eng.Stop(); err != nil {
+		t.Fatalf("Stop failed: %v", err)
 	}
 }

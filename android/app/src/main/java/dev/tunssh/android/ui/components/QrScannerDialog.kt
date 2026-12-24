@@ -95,7 +95,8 @@ fun QrScannerDialog(
                             )
                             val trimmed = decoded?.trim()
                             if (!trimmed.isNullOrEmpty() &&
-                                trimmed.startsWith("sshtun://", ignoreCase = true) &&
+                                (trimmed.startsWith("sshtun://", ignoreCase = true) ||
+                                    trimmed.startsWith("vless://", ignoreCase = true)) &&
                                 handled.compareAndSet(false, true)
                             ) {
                                 mainExecutor.execute {
@@ -158,7 +159,7 @@ fun QrScannerDialog(
                             color = TunSshColors.TextPrimary,
                         )
                         Text(
-                            text = "Point camera at a desktop tunssh QR code",
+                            text = "Point camera at a tunssh or vless:// QR code",
                             style = MaterialTheme.typography.bodySmall,
                             color = TunSshColors.TextMuted,
                         )

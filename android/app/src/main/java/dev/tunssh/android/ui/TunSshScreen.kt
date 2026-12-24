@@ -8,11 +8,11 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,39 +22,27 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.BatteryAlert
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Timer
-import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -72,24 +60,30 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.tunssh.android.model.AppSettings
 import dev.tunssh.android.model.ErrorDTO
 import dev.tunssh.android.model.Profile
 import dev.tunssh.android.model.StatusDTO
+import dev.tunssh.android.model.TunnelProtocol
 import dev.tunssh.android.model.TunnelState
 import dev.tunssh.android.ui.components.AppBypassDialog
 import dev.tunssh.android.ui.components.HostKeyDialog
 import dev.tunssh.android.ui.components.LogSheet
 import dev.tunssh.android.ui.components.ProfileDialog
 import dev.tunssh.android.ui.components.QrScannerDialog
+import dev.tunssh.android.ui.components.ServerPickerSheet
 import dev.tunssh.android.ui.components.ShareDialog
 import dev.tunssh.android.ui.theme.TunSshColors
 import kotlinx.coroutines.delay
@@ -100,6 +94,9 @@ private val PROFILE_FIXABLE_ERROR_CODES = setOf(
     "ERR_CONN_REFUSED",
     "ERR_AUTH_FAILED",
     "ERR_KEY_INVALID",
+    "ERR_VLESS_CONFIG",
+    "ERR_REALITY_HANDSHAKE",
+    "ERR_VLESS_AUTH",
 )
 
 @Composable
@@ -136,6 +133,7 @@ fun TunSshScreen(
     var shareDialogState by remember { mutableStateOf<Pair<Boolean, String?>>(false to null) }
     var shareSelectedProfileId by remember { mutableStateOf<String?>(null) }
     var scannedShareUri by remember { mutableStateOf<String?>(null) }
+    var serverSheetOpen by remember { mutableStateOf(false) }
     var appBypassOpen by remember { mutableStateOf(false) }
     var logsSheetOpen by remember { mutableStateOf(false) }
 
@@ -176,192 +174,161 @@ fun TunSshScreen(
     }
 
     val isTunnelActive = TunnelState.isActive(status.state)
+    val isConnected = status.state == TunnelState.CONNECTED
+    val isTransitioning = status.state == TunnelState.CONNECTING || status.state == TunnelState.RECONNECTING
+    val isError = status.state == TunnelState.ERROR
 
-    Scaffold(
-        containerColor = TunSshColors.BgCanvas,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        topBar = {
-            TopHeaderBar(
-                profiles = profiles,
-                activeProfile = activeProfile,
-                isTunnelActive = isTunnelActive,
-                unreadAlertCount = unreadAlertCount,
-                onSelectProfile = { viewModel.selectProfile(it) },
-                onAddProfile = {
-                    editingProfileId = null
-                    isCreatingProfile = true
-                },
-                onOpenShare = {
-                    shareSelectedProfileId = activeProfile?.id
-                    shareDialogState = true to null
-                },
-                onOpenLogs = {
-                    viewModel.markLogsOpened()
-                    logsSheetOpen = true
-                },
-            )
+    val glowColor by animateColorAsState(
+        targetValue = when {
+            isConnected -> TunSshColors.GlowConnected
+            isTransitioning -> Color(0xFF241C0E)
+            isError -> TunSshColors.GlowError
+            else -> TunSshColors.GlowIdle
         },
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (!isIgnoringBatteryOptimizations && !settings.batteryBannerDismissed) {
-                item(key = "battery_banner") {
-                    BatteryOptimizationBanner(
-                        onAllow = onRequestIgnoreBatteryOptimizations,
-                        onDismiss = { viewModel.dismissBatteryBanner() },
-                    )
-                }
-            }
+        animationSpec = tween(durationMillis = 550),
+        label = "orbital_glow",
+    )
 
-            status.lastError?.let { error ->
-                item(key = "error_card") {
-                    ErrorDiagnosticCard(
-                        error = error,
-                        canEditProfile = activeProfile != null && error.code in PROFILE_FIXABLE_ERROR_CODES,
-                        onEditProfile = {
-                            if (activeProfile != null) {
-                                isCreatingProfile = false
-                                editingProfileId = activeProfile.id
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(TunSshColors.BgCanvas)
+            .drawBehind {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(glowColor, TunSshColors.BgCanvas),
+                        center = Offset(size.width * 0.5f, size.height * 0.34f),
+                        radius = size.maxDimension * 0.65f,
+                    ),
+                )
+            },
+    ) {
+        Scaffold(
+            containerColor = Color.Transparent,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            topBar = {
+                OrbitalTopBar(
+                    unreadAlertCount = unreadAlertCount,
+                    onOpenShare = {
+                        shareSelectedProfileId = activeProfile?.id
+                        shareDialogState = true to null
+                    },
+                    onOpenLogs = {
+                        viewModel.markLogsOpened()
+                        logsSheetOpen = true
+                    },
+                )
+            },
+        ) { innerPadding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                // Flexible centered Orbital Cockpit
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    if (!isIgnoringBatteryOptimizations && !settings.batteryBannerDismissed) {
+                        BatteryOptimizationBanner(
+                            onAllow = onRequestIgnoreBatteryOptimizations,
+                            onDismiss = { viewModel.dismissBatteryBanner() },
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                    }
+
+                    status.lastError?.let { error ->
+                        ErrorDiagnosticCard(
+                            error = error,
+                            canEditProfile = activeProfile != null && error.code in PROFILE_FIXABLE_ERROR_CODES,
+                            onEditProfile = {
+                                if (activeProfile != null) {
+                                    isCreatingProfile = false
+                                    editingProfileId = activeProfile.id
+                                }
+                            },
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                    }
+
+                    OrbitalPowerHero(
+                        status = status,
+                        activeProfile = activeProfile,
+                        onConnect = {
+                            if (activeProfile == null) {
+                                editingProfileId = null
+                                isCreatingProfile = true
+                            } else {
+                                onRequestConnectWithPermissions(activeProfile.id)
                             }
                         },
+                        onDisconnect = { viewModel.disconnect() },
                     )
                 }
-            }
 
-            item(key = "hero_card") {
-                HeroConnectionCard(
-                    status = status,
-                    activeProfile = activeProfile,
-                    onConnect = {
-                        if (activeProfile == null) {
-                            editingProfileId = null
-                            isCreatingProfile = true
-                        } else {
-                            onRequestConnectWithPermissions(activeProfile.id)
-                        }
-                    },
-                    onDisconnect = { viewModel.disconnect() },
-                )
-            }
-
-            item(key = "routing_card") {
-                ModeRoutingCard(
-                    activeProfile = activeProfile,
-                    settings = settings,
-                    isTunnelActive = isTunnelActive,
-                    onToggleBypass = { bypass ->
-                        activeProfile?.let { viewModel.toggleBypass(it.id, bypass) }
-                    },
-                    onToggleIpv6 = { enabled -> viewModel.setEnableIpv6(enabled) },
-                    onOpenSplitTunneling = { appBypassOpen = true },
-                )
-            }
-
-            item(key = "profiles_header") {
-                Row(
+                // Bottom Thumb-Zone Dock
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(
-                        text = "Server Profiles (${profiles.size})",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = TunSshColors.TextPrimary,
+                    OrbitalRoutingCard(
+                        activeProfile = activeProfile,
+                        settings = settings,
+                        isTunnelActive = isTunnelActive,
+                        onToggleBypass = { bypass ->
+                            activeProfile?.let { viewModel.toggleBypass(it.id, bypass) }
+                        },
+                        onToggleIpv6 = { enabled -> viewModel.setEnableIpv6(enabled) },
+                        onOpenSplitTunneling = { appBypassOpen = true },
                     )
-                    TextButton(
-                        onClick = {
-                            editingProfileId = null
-                            isCreatingProfile = true
-                        },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Add Profile")
-                    }
-                }
-            }
 
-            if (profiles.isEmpty()) {
-                item(key = "empty_profiles") {
-                    Surface(
-                        color = TunSshColors.BgSurface,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, TunSshColors.BorderSubtle),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = "No SSH profiles yet",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = TunSshColors.TextPrimary,
-                            )
-                            Text(
-                                text = "Add your VPS details or import an sshtun://v1/ share link to start tunneling.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TunSshColors.TextMuted,
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    onClick = {
-                                        editingProfileId = null
-                                        isCreatingProfile = true
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = TunSshColors.AccentBlue),
-                                ) {
-                                    Text("Create Profile")
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        shareSelectedProfileId = null
-                                        shareDialogState = true to null
-                                    },
-                                ) {
-                                    Text("Import Link")
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                items(profiles, key = { it.id }) { profile ->
-                    val isSelected = profile.id == activeProfile?.id
-                    val isLockedByActiveTunnel = isTunnelActive && isSelected
-                    ProfileListCard(
-                        profile = profile,
-                        isSelected = isSelected,
-                        isLockedByActiveTunnel = isLockedByActiveTunnel,
-                        selectionLocked = isTunnelActive,
-                        onSelect = { viewModel.selectProfile(profile.id) },
-                        onEdit = {
-                            isCreatingProfile = false
-                            editingProfileId = profile.id
-                        },
-                        onShare = {
-                            shareSelectedProfileId = profile.id
-                            shareDialogState = true to null
-                        },
-                        onDelete = { viewModel.deleteProfile(profile.id) },
+                    ActiveServerBar(
+                        activeProfile = activeProfile,
+                        profileCount = profiles.size,
+                        onClick = { serverSheetOpen = true },
                     )
                 }
             }
-
-            item { Spacer(modifier = Modifier.height(16.dp)) }
         }
+    }
+
+    if (serverSheetOpen) {
+        ServerPickerSheet(
+            profiles = profiles,
+            activeProfileId = activeProfile?.id,
+            isTunnelActive = isTunnelActive,
+            onSelectProfile = { profileId -> viewModel.selectProfile(profileId) },
+            onAddProfile = {
+                serverSheetOpen = false
+                editingProfileId = null
+                isCreatingProfile = true
+            },
+            onOpenShareImport = {
+                serverSheetOpen = false
+                shareSelectedProfileId = activeProfile?.id
+                shareDialogState = true to null
+            },
+            onEditProfile = { profileId ->
+                serverSheetOpen = false
+                isCreatingProfile = false
+                editingProfileId = profileId
+            },
+            onShareProfile = { profileId ->
+                serverSheetOpen = false
+                shareSelectedProfileId = profileId
+                shareDialogState = true to null
+            },
+            onDeleteProfile = { profileId -> viewModel.deleteProfile(profileId) },
+            onDismiss = { serverSheetOpen = false },
+        )
     }
 
     if (isCreatingProfile || editingProfile != null) {
@@ -371,11 +338,12 @@ fun TunSshScreen(
             onConsumePickedPrivateKey = onConsumePickedPrivateKey,
             onRequestPickPemFile = onRequestPickPemFile,
             onClearHostKey = { profileId -> viewModel.clearHostKey(profileId) },
+            onParseVlessUri = { uri -> viewModel.parseVlessUri(uri) },
             onDismiss = {
                 isCreatingProfile = false
                 editingProfileId = null
             },
-            onSave = { existingId, name, host, port, username, authType, password, privateKey, keyPassphrase, bypassIranLan ->
+            onSave = { existingId, name, host, port, username, authType, password, privateKey, keyPassphrase, bypassIranLan, protocol, vlessUuid, vlessConfig ->
                 viewModel.saveProfile(
                     existingId = existingId,
                     name = name,
@@ -387,6 +355,9 @@ fun TunSshScreen(
                     privateKey = privateKey,
                     keyPassphrase = keyPassphrase,
                     bypassIranLan = bypassIranLan,
+                    protocol = protocol,
+                    vlessUuid = vlessUuid,
+                    vlessConfig = vlessConfig,
                 ) {
                     isCreatingProfile = false
                     editingProfileId = null
@@ -456,23 +427,377 @@ fun TunSshScreen(
 }
 
 @Composable
-private fun TopHeaderBar(
-    profiles: List<Profile>,
-    activeProfile: Profile?,
-    isTunnelActive: Boolean,
+private fun OrbitalTopBar(
     unreadAlertCount: Int,
-    onSelectProfile: (String) -> Unit,
-    onAddProfile: () -> Unit,
     onOpenShare: () -> Unit,
     onOpenLogs: () -> Unit,
 ) {
-    var selectorExpanded by remember { mutableStateOf(false) }
-
-    Surface(
-        color = TunSshColors.BgCanvas,
-        tonalElevation = 0.dp,
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(modifier = Modifier.statusBarsPadding()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Shield,
+                contentDescription = null,
+                tint = TunSshColors.AccentBlue,
+                modifier = Modifier.size(20.dp),
+            )
+            Text(
+                text = "tunssh",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = TunSshColors.TextPrimary,
+            )
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Surface(
+                color = Color.White.copy(alpha = 0.06f),
+                shape = CircleShape,
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+                modifier = Modifier.size(38.dp),
+            ) {
+                IconButton(onClick = onOpenShare) {
+                    Icon(
+                        imageVector = Icons.Rounded.QrCodeScanner,
+                        contentDescription = "Share or scan QR",
+                        tint = TunSshColors.TextPrimary.copy(alpha = 0.85f),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            BadgedBox(
+                badge = {
+                    if (unreadAlertCount > 0) {
+                        Badge(containerColor = TunSshColors.ErrorRed) {
+                            Text(
+                                text = if (unreadAlertCount > 99) "99+" else "$unreadAlertCount",
+                                color = Color.White,
+                            )
+                        }
+                    }
+                },
+            ) {
+                Surface(
+                    color = Color.White.copy(alpha = 0.06f),
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    IconButton(onClick = onOpenLogs) {
+                        Icon(
+                            imageVector = Icons.Rounded.Terminal,
+                            contentDescription = "Diagnostic logs",
+                            tint = TunSshColors.TextPrimary.copy(alpha = 0.85f),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OrbitalPowerHero(
+    status: StatusDTO,
+    activeProfile: Profile?,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit,
+) {
+    var elapsedSeconds by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(status.state, status.connectedAtUnix) {
+        if (status.state != TunnelState.CONNECTED || status.connectedAtUnix <= 0L) {
+            elapsedSeconds = 0L
+            return@LaunchedEffect
+        }
+        while (true) {
+            val nowSec = System.currentTimeMillis() / 1000L
+            elapsedSeconds = (nowSec - status.connectedAtUnix).coerceAtLeast(0L)
+            delay(1000L)
+        }
+    }
+
+    val isConnected = status.state == TunnelState.CONNECTED
+    val isTransitioning = status.state == TunnelState.CONNECTING || status.state == TunnelState.RECONNECTING
+    val isError = status.state == TunnelState.ERROR
+
+    val ringColor by animateColorAsState(
+        targetValue = when {
+            isConnected -> TunSshColors.ConnectedGreen
+            isTransitioning -> TunSshColors.WarningAmber
+            isError -> TunSshColors.ErrorRed
+            else -> TunSshColors.AccentBlue
+        },
+        animationSpec = tween(durationMillis = 350),
+        label = "ring_accent",
+    )
+
+    val buttonTopColor by animateColorAsState(
+        targetValue = when {
+            isConnected -> Color(0xFF16A34A)
+            isTransitioning -> Color(0xFFD97706)
+            isError -> Color(0xFF7F1D1D)
+            else -> Color(0xFF1E293B)
+        },
+        animationSpec = tween(durationMillis = 350),
+        label = "btn_top",
+    )
+
+    val buttonBottomColor by animateColorAsState(
+        targetValue = when {
+            isConnected -> TunSshColors.ConnectedTeal
+            isTransitioning -> Color(0xFF92400E)
+            isError -> Color(0xFF450A0A)
+            else -> TunSshColors.BgSurface
+        },
+        animationSpec = tween(durationMillis = 350),
+        label = "btn_bottom",
+    )
+
+    val statusLabel = when (status.state) {
+        TunnelState.CONNECTED -> if (status.tunAttached) "CONNECTED • TUN" else "CONNECTED"
+        TunnelState.CONNECTING -> "CONNECTING..."
+        TunnelState.RECONNECTING -> "RECONNECTING (#${status.attempt.coerceAtLeast(1)})"
+        TunnelState.ERROR -> "ACTION REQUIRED"
+        else -> "PAUSED"
+    }
+
+    val statusTextColor = when {
+        isConnected -> Color(0xFF4ADE80)
+        isTransitioning -> TunSshColors.WarningAmber
+        isError -> TunSshColors.ErrorRed
+        else -> TunSshColors.TextMuted
+    }
+
+    val subtitleText = when {
+        isConnected -> FormatUtils.formatDuration(elapsedSeconds)
+        activeProfile == null -> "Tap ring to add a server"
+        isTransitioning -> "Tap ring to cancel"
+        isError -> "Tap ring to retry"
+        else -> "Tap ring to start"
+    }
+
+    val buttonLabel = when {
+        activeProfile == null -> "Add Server"
+        isConnected -> "Stop"
+        isTransitioning -> "Cancel"
+        isError -> "Retry"
+        else -> "Connect"
+    }
+
+    val infinite = rememberInfiniteTransition(label = "orbital_pulse")
+    val pulseScale by infinite.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.06f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1400),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "pulse_scale",
+    )
+    val pulseAlpha by infinite.animateFloat(
+        initialValue = 0.42f,
+        targetValue = 0.16f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1400),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "pulse_alpha",
+    )
+
+    val outerScale = if (isConnected || isTransitioning) pulseScale else 1f
+    val outerAlpha = if (isConnected || isTransitioning) pulseAlpha else 0.18f
+    val innerAlpha = if (isConnected || isTransitioning) 0.42f else 0.24f
+
+    val protocolLabel = when {
+        activeProfile?.isVless() == true || status.protocol == TunnelProtocol.VLESS -> "VLESS"
+        activeProfile != null -> "SSH"
+        else -> "TUN"
+    }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text = statusLabel,
+            style = MaterialTheme.typography.labelMedium.copy(
+                letterSpacing = 2.sp,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = statusTextColor,
+        )
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        Text(
+            text = subtitleText,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontFamily = FontFamily.Monospace,
+            ),
+            color = TunSshColors.TextMuted,
+        )
+
+        Spacer(modifier = Modifier.height(22.dp))
+
+        Box(
+            modifier = Modifier.size(216.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            // Outer concentric pulsing ring
+            Box(
+                modifier = Modifier
+                    .size(212.dp)
+                    .scale(outerScale)
+                    .border(
+                        width = 1.dp,
+                        color = ringColor.copy(alpha = outerAlpha),
+                        shape = CircleShape,
+                    ),
+            )
+
+            // Inner concentric ring
+            Box(
+                modifier = Modifier
+                    .size(170.dp)
+                    .border(
+                        width = 1.dp,
+                        color = ringColor.copy(alpha = innerAlpha),
+                        shape = CircleShape,
+                    ),
+            )
+
+            // Center interactive power orb
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(132.dp)
+                    .clip(CircleShape)
+                    .background(
+                        brush = Brush.linearGradient(
+                            colors = listOf(buttonTopColor, buttonBottomColor),
+                        ),
+                    )
+                    .border(
+                        width = 2.dp,
+                        color = ringColor,
+                        shape = CircleShape,
+                    )
+                    .clickable(role = Role.Button) {
+                        if (isConnected || isTransitioning) {
+                            onDisconnect()
+                        } else {
+                            onConnect()
+                        }
+                    },
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PowerSettingsNew,
+                        contentDescription = buttonLabel,
+                        tint = Color.White,
+                        modifier = Modifier.size(32.dp),
+                    )
+                    Text(
+                        text = buttonLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                        ),
+                        color = Color.White,
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // Live Telemetry Pill
+        Surface(
+            color = Color.White.copy(alpha = 0.06f),
+            shape = RoundedCornerShape(24.dp),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(ringColor),
+                )
+                Text(
+                    text = if (isConnected && status.rttMs > 0) "${status.rttMs} ms" else "Standby",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                    ),
+                    color = TunSshColors.TextPrimary,
+                )
+                Text(
+                    text = "·",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TunSshColors.TextSubtle,
+                )
+                Text(
+                    text = protocolLabel,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                    ),
+                    color = TunSshColors.TextMuted,
+                )
+            }
+        }
+
+        if (isConnected || status.rxBytes > 0L || status.txBytes > 0L) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "↓ ${FormatUtils.formatBytes(status.rxBytes)} (${FormatUtils.formatRate(status.rxRateBps)})   ↑ ${FormatUtils.formatBytes(status.txBytes)} (${FormatUtils.formatRate(status.txRateBps)})",
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                ),
+                color = TunSshColors.TextMuted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun OrbitalRoutingCard(
+    activeProfile: Profile?,
+    settings: AppSettings,
+    isTunnelActive: Boolean,
+    onToggleBypass: (Boolean) -> Unit,
+    onToggleIpv6: (Boolean) -> Unit,
+    onOpenSplitTunneling: () -> Unit,
+) {
+    Surface(
+        color = TunSshColors.BgSurface.copy(alpha = 0.94f),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Bypass Iran & LAN
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -480,128 +805,180 @@ private fun TopHeaderBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Surface(
-                        color = TunSshColors.AccentBlue.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, TunSshColors.AccentBlue.copy(alpha = 0.4f)),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Shield,
-                            contentDescription = "tunssh",
-                            tint = TunSshColors.AccentBlue,
-                            modifier = Modifier
-                                .padding(7.dp)
-                                .size(20.dp),
-                        )
-                    }
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "tunssh",
-                        style = MaterialTheme.typography.titleLarge,
+                        text = "Bypass Iran & LAN",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                         color = TunSshColors.TextPrimary,
                     )
-
-                    Spacer(modifier = Modifier.width(4.dp))
-
-                    Box {
-                        Surface(
-                            color = TunSshColors.BgSurface,
-                            shape = RoundedCornerShape(20.dp),
-                            border = BorderStroke(1.dp, TunSshColors.BorderSubtle),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(20.dp))
-                                .clickable(enabled = !isTunnelActive) { selectorExpanded = true },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = activeProfile?.name ?: "No profile",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (isTunnelActive) {
-                                        TunSshColors.TextMuted
-                                    } else {
-                                        TunSshColors.TextPrimary
-                                    },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Spacer(modifier = Modifier.width(2.dp))
-                                Icon(
-                                    imageVector = Icons.Rounded.KeyboardArrowDown,
-                                    contentDescription = "Switch profile",
-                                    tint = TunSshColors.TextMuted,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                        }
-
-                        DropdownMenu(
-                            expanded = selectorExpanded,
-                            onDismissRequest = { selectorExpanded = false },
-                            containerColor = TunSshColors.BgElevated,
-                        ) {
-                            profiles.forEach { profile ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text("${profile.name} (${profile.host}:${profile.port})")
-                                    },
-                                    onClick = {
-                                        onSelectProfile(profile.id)
-                                        selectorExpanded = false
-                                    },
-                                )
-                            }
-                            if (profiles.isNotEmpty()) {
-                                HorizontalDivider(color = TunSshColors.BorderSubtle)
-                            }
-                            DropdownMenuItem(
-                                text = { Text("+ New Profile", color = TunSshColors.AccentBlue) },
-                                onClick = {
-                                    selectorExpanded = false
-                                    onAddProfile()
-                                },
-                            )
-                        }
-                    }
+                    Text(
+                        text = "Keep local sites direct (live toggle)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TunSshColors.TextMuted,
+                    )
                 }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = activeProfile?.bypassIranLan ?: true,
+                    enabled = activeProfile != null,
+                    onCheckedChange = onToggleBypass,
+                )
+            }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onOpenShare) {
-                        Icon(
-                            imageVector = Icons.Rounded.Share,
-                            contentDescription = "Share or import profile",
-                            tint = TunSshColors.TextMuted,
-                        )
-                    }
-                    IconButton(onClick = onOpenLogs) {
-                        BadgedBox(
-                            badge = {
-                                if (unreadAlertCount > 0) {
-                                    Badge(containerColor = TunSshColors.ErrorRed) {
-                                        Text(
-                                            text = if (unreadAlertCount > 99) "99+" else "$unreadAlertCount",
-                                            color = Color.White,
-                                        )
-                                    }
-                                }
-                            },
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Terminal,
-                                contentDescription = "Diagnostic logs",
-                                tint = TunSshColors.TextMuted,
-                            )
-                        }
-                    }
+            HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+
+            // IPv6 Leak Prevention
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "IPv6 Leak Prevention",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = TunSshColors.TextPrimary,
+                    )
+                    Text(
+                        text = if (isTunnelActive) {
+                            "Disconnect to change"
+                        } else {
+                            "fd98:18::2 DNS guard"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TunSshColors.TextMuted,
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = settings.enableIpv6,
+                    enabled = !isTunnelActive,
+                    onCheckedChange = onToggleIpv6,
+                )
+            }
+
+            HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+
+            // Per-App Split Tunnel
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenSplitTunneling)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Per-App Split Tunnel",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = TunSshColors.TextPrimary,
+                    )
+                    Text(
+                        text = "${settings.disallowedPackages.size} excluded",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TunSshColors.TextMuted,
+                    )
+                }
+                Text(
+                    text = "Edit",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = TunSshColors.AccentBlue,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveServerBar(
+    activeProfile: Profile?,
+    profileCount: Int,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = TunSshColors.BgElevated,
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                color = TunSshColors.AccentBlue.copy(alpha = 0.15f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.size(40.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = when {
+                            activeProfile == null -> "+"
+                            activeProfile.isVless() -> "VL"
+                            else -> "SH"
+                        },
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                        ),
+                        color = TunSshColors.AccentBlue,
+                    )
                 }
             }
-            HorizontalDivider(color = TunSshColors.BorderSubtle)
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = activeProfile?.name ?: "No Server Profile",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = TunSshColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = activeProfile?.displaySummary() ?: "Tap to create or import",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                    ),
+                    color = TunSshColors.TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (profileCount > 0) {
+                Surface(
+                    color = Color.White.copy(alpha = 0.08f),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text(
+                        text = "$profileCount",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = FontFamily.Monospace,
+                        ),
+                        color = TunSshColors.TextMuted,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+            }
+
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowUp,
+                contentDescription = "Open server picker",
+                tint = TunSshColors.TextMuted,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }
@@ -612,8 +989,8 @@ private fun BatteryOptimizationBanner(
     onDismiss: () -> Unit,
 ) {
     Surface(
-        color = TunSshColors.WarningAmber.copy(alpha = 0.1f),
-        shape = RoundedCornerShape(12.dp),
+        color = TunSshColors.WarningAmber.copy(alpha = 0.12f),
+        shape = RoundedCornerShape(16.dp),
         border = BorderStroke(1.dp, TunSshColors.WarningAmber.copy(alpha = 0.4f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -629,16 +1006,16 @@ private fun BatteryOptimizationBanner(
                     imageVector = Icons.Rounded.BatteryAlert,
                     contentDescription = null,
                     tint = TunSshColors.WarningAmber,
-                    modifier = Modifier.size(20.dp),
+                    modifier = Modifier.size(18.dp),
                 )
                 Text(
                     text = "Keep Tunnel Alive in Background",
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                     color = TunSshColors.WarningAmber,
                 )
             }
             Text(
-                text = "Allow unrestricted battery usage so Android Doze does not suspend your SSH tunnel while the screen is off.",
+                text = "Allow unrestricted battery usage so Android Doze does not suspend your tunnel while the screen is off.",
                 style = MaterialTheme.typography.bodySmall,
                 color = TunSshColors.TextMuted,
             )
@@ -668,8 +1045,8 @@ private fun ErrorDiagnosticCard(
     onEditProfile: () -> Unit,
 ) {
     Surface(
-        color = TunSshColors.ErrorRed.copy(alpha = 0.1f),
-        shape = RoundedCornerShape(12.dp),
+        color = TunSshColors.ErrorRed.copy(alpha = 0.12f),
+        shape = RoundedCornerShape(16.dp),
         border = BorderStroke(1.dp, TunSshColors.ErrorRed.copy(alpha = 0.45f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -720,491 +1097,6 @@ private fun ErrorDiagnosticCard(
                         Text("Edit Profile")
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HeroConnectionCard(
-    status: StatusDTO,
-    activeProfile: Profile?,
-    onConnect: () -> Unit,
-    onDisconnect: () -> Unit,
-) {
-    var elapsedSeconds by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(status.state, status.connectedAtUnix) {
-        if (status.state != TunnelState.CONNECTED || status.connectedAtUnix <= 0L) {
-            elapsedSeconds = 0L
-            return@LaunchedEffect
-        }
-        while (true) {
-            val nowSec = System.currentTimeMillis() / 1000L
-            elapsedSeconds = (nowSec - status.connectedAtUnix).coerceAtLeast(0L)
-            delay(1000L)
-        }
-    }
-
-    val isConnected = status.state == TunnelState.CONNECTED
-    val isTransitioning = status.state == TunnelState.CONNECTING || status.state == TunnelState.RECONNECTING
-    val isError = status.state == TunnelState.ERROR
-
-    val statusColor = when {
-        isConnected -> TunSshColors.ConnectedGreen
-        isTransitioning -> TunSshColors.WarningAmber
-        isError -> TunSshColors.ErrorRed
-        else -> TunSshColors.DisconnectedSlate
-    }
-
-    val statusLabel = when (status.state) {
-        TunnelState.CONNECTED -> if (status.tunAttached) "Connected • TUN" else "Connected"
-        TunnelState.CONNECTING -> "Connecting..."
-        TunnelState.RECONNECTING -> "Reconnecting (attempt #${status.attempt.coerceAtLeast(1)})..."
-        TunnelState.ERROR -> "Action Required"
-        else -> "Disconnected"
-    }
-
-    val pulseAlpha = if (isTransitioning) {
-        val transition = rememberInfiniteTransition(label = "pulse")
-        val alpha by transition.animateFloat(
-            initialValue = 1f,
-            targetValue = 0.3f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 700),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "dot_alpha",
-        )
-        alpha
-    } else {
-        1f
-    }
-
-    val buttonColor by animateColorAsState(
-        targetValue = when {
-            isConnected -> TunSshColors.ErrorRed
-            isTransitioning -> TunSshColors.WarningAmber
-            else -> TunSshColors.AccentBlue
-        },
-        label = "connect_btn_color",
-    )
-
-    val buttonLabel = when {
-        activeProfile == null -> "Create First Profile"
-        isConnected -> "Disconnect"
-        status.state == TunnelState.CONNECTING -> "Cancel Connection"
-        status.state == TunnelState.RECONNECTING -> "Cancel Reconnect"
-        else -> "Connect"
-    }
-
-    Surface(
-        color = TunSshColors.BgSurface,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, TunSshColors.BorderSubtle),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Surface(
-                    color = statusColor.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.45f)),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .alpha(pulseAlpha)
-                                .clip(CircleShape)
-                                .background(statusColor),
-                        )
-                        Text(
-                            text = statusLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = statusColor,
-                        )
-                    }
-                }
-
-                Text(
-                    text = FormatUtils.formatDuration(elapsedSeconds),
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    color = if (isConnected) TunSshColors.TextPrimary else TunSshColors.TextSubtle,
-                )
-            }
-
-            if (activeProfile != null) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = activeProfile.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = TunSshColors.TextPrimary,
-                    )
-                    Text(
-                        text = "${activeProfile.username}@${activeProfile.host}:${activeProfile.port}",
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = TunSshColors.TextMuted,
-                    )
-                }
-            }
-
-            Button(
-                onClick = {
-                    if (isConnected || isTransitioning) {
-                        onDisconnect()
-                    } else {
-                        onConnect()
-                    }
-                },
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = buttonColor),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.PowerSettingsNew,
-                    contentDescription = null,
-                    tint = if (isTransitioning) TunSshColors.BgCanvas else Color.White,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = buttonLabel,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (isTransitioning) TunSshColors.BgCanvas else Color.White,
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TelemetryTile(
-                    icon = Icons.Rounded.Speed,
-                    label = "RTT",
-                    value = if (isConnected && status.rttMs > 0) "${status.rttMs} ms" else "—",
-                    subValue = "SSH ping",
-                    modifier = Modifier.weight(1f),
-                )
-                TelemetryTile(
-                    icon = Icons.Rounded.Timer,
-                    label = "Uptime",
-                    value = if (isConnected) FormatUtils.formatDuration(elapsedSeconds) else "—",
-                    subValue = if (status.tunAttached) "TUN up" else "Standby",
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TelemetryTile(
-                    icon = Icons.Rounded.ArrowDownward,
-                    label = "Download",
-                    value = FormatUtils.formatBytes(status.rxBytes),
-                    subValue = FormatUtils.formatRate(status.rxRateBps),
-                    modifier = Modifier.weight(1f),
-                )
-                TelemetryTile(
-                    icon = Icons.Rounded.ArrowUpward,
-                    label = "Upload",
-                    value = FormatUtils.formatBytes(status.txBytes),
-                    subValue = FormatUtils.formatRate(status.txRateBps),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun TelemetryTile(
-    icon: ImageVector,
-    label: String,
-    value: String,
-    subValue: String,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        color = TunSshColors.BgInset,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, TunSshColors.BorderSubtle),
-        modifier = modifier,
-    ) {
-        Column(
-            modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = TunSshColors.TextSubtle,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TunSshColors.TextMuted,
-                )
-            }
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
-                color = TunSshColors.TextPrimary,
-            )
-            Text(
-                text = subValue,
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                color = TunSshColors.TextSubtle,
-            )
-        }
-    }
-}
-
-@Composable
-private fun ModeRoutingCard(
-    activeProfile: Profile?,
-    settings: AppSettings,
-    isTunnelActive: Boolean,
-    onToggleBypass: (Boolean) -> Unit,
-    onToggleIpv6: (Boolean) -> Unit,
-    onOpenSplitTunneling: () -> Unit,
-) {
-    Surface(
-        color = TunSshColors.BgSurface,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, TunSshColors.BorderSubtle),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Text(
-                text = "Routing & Leak Protection",
-                style = MaterialTheme.typography.titleMedium,
-                color = TunSshColors.TextPrimary,
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Bypass Iran & LAN",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TunSshColors.TextPrimary,
-                    )
-                    Text(
-                        text = "Route Iranian & local subnets directly (live toggle)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TunSshColors.TextMuted,
-                    )
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                Switch(
-                    checked = activeProfile?.bypassIranLan ?: true,
-                    enabled = activeProfile != null,
-                    onCheckedChange = onToggleBypass,
-                )
-            }
-
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 10.dp),
-                color = TunSshColors.BorderSubtle,
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "IPv6 Leak Prevention",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TunSshColors.TextPrimary,
-                    )
-                    Text(
-                        text = if (isTunnelActive) {
-                            "Disconnect to change IPv6 TUN routing"
-                        } else {
-                            "Capture IPv6 routes into TUN to prevent leaks"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TunSshColors.TextMuted,
-                    )
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                Switch(
-                    checked = settings.enableIpv6,
-                    enabled = !isTunnelActive,
-                    onCheckedChange = onToggleIpv6,
-                )
-            }
-
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 10.dp),
-                color = TunSshColors.BorderSubtle,
-            )
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onOpenSplitTunneling)
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Apps,
-                        contentDescription = null,
-                        tint = TunSshColors.AccentBlue,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Column {
-                        Text(
-                            text = "Per-App Split Tunneling",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = TunSshColors.TextPrimary,
-                        )
-                        Text(
-                            text = "${settings.disallowedPackages.size} apps excluded (banking / domestic)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TunSshColors.TextMuted,
-                        )
-                    }
-                }
-                Text(
-                    text = "Configure",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = TunSshColors.AccentBlue,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ProfileListCard(
-    profile: Profile,
-    isSelected: Boolean,
-    isLockedByActiveTunnel: Boolean,
-    selectionLocked: Boolean,
-    onSelect: () -> Unit,
-    onEdit: () -> Unit,
-    onShare: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    val borderColor = if (isSelected) {
-        TunSshColors.AccentBlue.copy(alpha = 0.65f)
-    } else {
-        TunSshColors.BorderSubtle
-    }
-
-    Surface(
-        color = TunSshColors.BgSurface,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, borderColor),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(enabled = !selectionLocked) { onSelect() },
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            RadioButton(
-                selected = isSelected,
-                enabled = !selectionLocked,
-                onClick = onSelect,
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = profile.name,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                        color = TunSshColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (profile.pinnedHostKey != null) {
-                        Icon(
-                            imageVector = Icons.Rounded.VerifiedUser,
-                            contentDescription = "Host key pinned",
-                            tint = TunSshColors.ConnectedGreen,
-                            modifier = Modifier.size(15.dp),
-                        )
-                    }
-                }
-                Text(
-                    text = "${profile.username}@${profile.host}:${profile.port} • ${profile.authType}",
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    color = TunSshColors.TextMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            IconButton(onClick = onShare) {
-                Icon(
-                    imageVector = Icons.Rounded.Share,
-                    contentDescription = "Share profile",
-                    tint = TunSshColors.TextMuted,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-            IconButton(
-                onClick = onEdit,
-                enabled = !isLockedByActiveTunnel,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Edit,
-                    contentDescription = "Edit profile",
-                    tint = if (isLockedByActiveTunnel) TunSshColors.TextSubtle else TunSshColors.TextMuted,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-            IconButton(
-                onClick = onDelete,
-                enabled = !isLockedByActiveTunnel,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Delete,
-                    contentDescription = "Delete profile",
-                    tint = if (isLockedByActiveTunnel) TunSshColors.TextSubtle else TunSshColors.ErrorRed,
-                    modifier = Modifier.size(18.dp),
-                )
             }
         }
     }

@@ -2,6 +2,8 @@
 // SSH, embedded DNS, FD-backed TUN runner, IPv4 CIDR complement, and share-link packages.
 package mobile
 
+import "github.com/AlirezaDelkhahi/tunssh/internal/profile"
+
 // SocketProtector protects outbound sockets from VPN routing loops (Android VpnService.protect).
 type SocketProtector interface {
 	Protect(fd int32) bool
@@ -20,18 +22,21 @@ type hostKeyPinDTO struct {
 }
 
 type connectConfigDTO struct {
-	ProfileID     string         `json:"profile_id"`
-	Host          string         `json:"host"`
-	Port          int            `json:"port"`
-	Username      string         `json:"username"`
-	AuthType      string         `json:"auth_type"`
-	Password      string         `json:"password"`
-	PrivateKey    string         `json:"private_key"`
-	KeyPassphrase string         `json:"key_passphrase"`
-	PinnedHostKey *hostKeyPinDTO `json:"pinned_host_key"`
-	BypassIranLAN bool           `json:"bypass_iran_lan"`
-	EnableIPv6    bool           `json:"enable_ipv6"`
-	UpstreamDNS   []string       `json:"upstream_dns"`
+	Protocol      string               `json:"protocol,omitempty"`
+	ProfileID     string               `json:"profile_id"`
+	Host          string               `json:"host"`
+	Port          int                  `json:"port"`
+	Username      string               `json:"username"`
+	AuthType      string               `json:"auth_type"`
+	Password      string               `json:"password"`
+	PrivateKey    string               `json:"private_key"`
+	KeyPassphrase string               `json:"key_passphrase"`
+	PinnedHostKey *hostKeyPinDTO       `json:"pinned_host_key"`
+	VLESSUUID     string               `json:"vless_uuid,omitempty"`
+	VLESS         *profile.VLESSConfig `json:"vless,omitempty"`
+	BypassIranLAN bool                 `json:"bypass_iran_lan"`
+	EnableIPv6    bool                 `json:"enable_ipv6"`
+	UpstreamDNS   []string             `json:"upstream_dns"`
 }
 
 type errorDTO struct {
@@ -42,6 +47,7 @@ type errorDTO struct {
 }
 
 type statusDTO struct {
+	Protocol        string    `json:"protocol,omitempty"`
 	State           string    `json:"state"`
 	ProfileID       string    `json:"profile_id"`
 	Attempt         int       `json:"attempt"`
@@ -85,6 +91,7 @@ type vpnPlanDTO struct {
 	TunIPv6Addr   string         `json:"tun_ipv6_addr,omitempty"`
 	TunIPv6Prefix int            `json:"tun_ipv6_prefix,omitempty"`
 	DNSIPv4       string         `json:"dns_ipv4"`
+	DNSIPv6       string         `json:"dns_ipv6,omitempty"`
 	MTU           int            `json:"mtu"`
 	Routes        []cidrRouteDTO `json:"routes"`
 }
@@ -93,6 +100,10 @@ type shareLinkMetaDTO struct {
 	Version    int    `json:"version"`
 	Mode       string `json:"mode"`
 	HasHostKey bool   `json:"has_host_key"`
+	Protocol   string `json:"protocol,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Host       string `json:"host,omitempty"`
+	Port       int    `json:"port,omitempty"`
 }
 
 type shareHostKeyDTO struct {
@@ -101,13 +112,24 @@ type shareHostKeyDTO struct {
 }
 
 type sharePayloadDTO struct {
-	Name          string           `json:"name"`
-	Host          string           `json:"host"`
-	Port          int              `json:"port"`
-	User          string           `json:"user"`
-	AuthType      string           `json:"auth_type"`
-	Secret        string           `json:"secret"`
-	KeyPassphrase string           `json:"key_passphrase,omitempty"`
-	HostKey       *shareHostKeyDTO `json:"host_key,omitempty"`
-	Mode          string           `json:"mode,omitempty"`
+	Protocol      string               `json:"protocol,omitempty"`
+	Name          string               `json:"name"`
+	Host          string               `json:"host"`
+	Port          int                  `json:"port"`
+	User          string               `json:"user"`
+	AuthType      string               `json:"auth_type"`
+	Secret        string               `json:"secret"`
+	KeyPassphrase string               `json:"key_passphrase,omitempty"`
+	HostKey       *shareHostKeyDTO     `json:"host_key,omitempty"`
+	VLESSUUID     string               `json:"vless_uuid,omitempty"`
+	VLESS         *profile.VLESSConfig `json:"vless,omitempty"`
+	Mode          string               `json:"mode,omitempty"`
+}
+
+type parsedVlessDTO struct {
+	Name      string              `json:"name"`
+	Host      string              `json:"host"`
+	Port      int                 `json:"port"`
+	VLESSUUID string              `json:"vless_uuid"`
+	VLESS     profile.VLESSConfig `json:"vless"`
 }

@@ -17,6 +17,7 @@ import dev.tunssh.android.model.ErrorDTO
 import dev.tunssh.android.model.HostKeyPinDTO
 import dev.tunssh.android.model.HostKeyPromptDTO
 import dev.tunssh.android.model.LogEntryDTO
+import dev.tunssh.android.model.ParsedVlessDTO
 import dev.tunssh.android.model.Profile
 import dev.tunssh.android.model.ProfileSecrets
 import dev.tunssh.android.model.ShareHostKeyDTO
@@ -24,8 +25,10 @@ import dev.tunssh.android.model.ShareLinkMetaDTO
 import dev.tunssh.android.model.ShareMode
 import dev.tunssh.android.model.SharePayloadDTO
 import dev.tunssh.android.model.StatusDTO
+import dev.tunssh.android.model.TunnelProtocol
 import dev.tunssh.android.model.TunnelState
 import dev.tunssh.android.model.VPNPlanDTO
+import dev.tunssh.android.model.VlessConfigDTO
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -404,5 +407,147 @@ class ModelSerializationTest {
             reader.reset()
         }
         assertEquals(sampleUri, decoded.text)
+    }
+
+    @Test
+    fun vlessConfigAndParsedVlessRoundTripWithExactGoKeys() {
+        val vlessCfg = VlessConfigDTO(
+            flow = "xtls-rprx-vision",
+            encryption = "none",
+            network = "xhttp",
+            security = "reality",
+            sni = "www.microsoft.com",
+            fingerprint = "chrome",
+            publicKey = "pbk-sample",
+            shortId = "01ab23cd",
+            spiderX = "/",
+            alpn = listOf("h2", "http/1.1"),
+            host = "cdn.example.com",
+            path = "/xhttp",
+            serviceName = "grpc-svc",
+            mode = "auto",
+            allowInsecure = true,
+            enableUdp = true,
+        )
+        val obj = vlessCfg.toJson()
+        assertEquals("xtls-rprx-vision", obj.getString("flow"))
+        assertEquals("none", obj.getString("encryption"))
+        assertEquals("xhttp", obj.getString("network"))
+        assertEquals("reality", obj.getString("security"))
+        assertEquals("www.microsoft.com", obj.getString("sni"))
+        assertEquals("chrome", obj.getString("fingerprint"))
+        assertEquals("pbk-sample", obj.getString("public_key"))
+        assertEquals("01ab23cd", obj.getString("short_id"))
+        assertEquals("/", obj.getString("spider_x"))
+        assertEquals("h2", obj.getJSONArray("alpn").getString(0))
+        assertEquals("http/1.1", obj.getJSONArray("alpn").getString(1))
+        assertEquals("cdn.example.com", obj.getString("host"))
+        assertEquals("/xhttp", obj.getString("path"))
+        assertEquals("grpc-svc", obj.getString("service_name"))
+        assertEquals("auto", obj.getString("mode"))
+        assertTrue(obj.getBoolean("allow_insecure"))
+        assertTrue(obj.getBoolean("enable_udp"))
+        assertEquals(vlessCfg, VlessConfigDTO.fromJson(obj))
+
+        val parsedJson = """
+            {
+              "name": "Paris-Reality",
+              "host": "203.0.113.10",
+              "port": 443,
+              "vless_uuid": "11111111-2222-4333-8444-555555555555",
+              "vless": {
+                "network": "tcp",
+                "security": "reality",
+                "sni": "www.asus.com",
+                "fingerprint": "chrome",
+                "public_key": "abc",
+                "enable_udp": true
+              }
+            }
+        """.trimIndent()
+        val parsed = ParsedVlessDTO.fromJsonString(parsedJson)
+        assertEquals("Paris-Reality", parsed.name)
+        assertEquals("203.0.113.10", parsed.host)
+        assertEquals(443, parsed.port)
+        assertEquals("11111111-2222-4333-8444-555555555555", parsed.vlessUuid)
+        assertEquals("tcp", parsed.vless.network)
+        assertEquals("reality", parsed.vless.security)
+        assertTrue(parsed.vless.enableUdp)
+    }
+
+    @Test
+    fun connectConfigVlessAndLegacySshDefault() {
+        val vlessCfg = VlessConfigDTO(network = "tcp", security = "reality", sni = "www.microsoft.com", publicKey = "pk")
+        val cfg = ConnectConfigDTO(
+            profileId = "v1",
+            host = "203.0.113.10",
+            port = 443,
+            bypassIranLan = true,
+            enableIpv6 = true,
+            protocol = TunnelProtocol.VLESS,
+            vlessUuid = "11111111-2222-4333-8444-555555555555",
+            vless = vlessCfg,
+        )
+        val obj = cfg.toJson()
+        assertEquals("vless", obj.getString("protocol"))
+        assertEquals("11111111-2222-4333-8444-555555555555", obj.getString("vless_uuid"))
+        assertEquals(vlessCfg, VlessConfigDTO.fromJson(obj.getJSONObject("vless")))
+        assertEquals(cfg, ConnectConfigDTO.fromJson(obj))
+
+        val legacySsh = ConnectConfigDTO.fromJsonString("""{"profile_id":"s1","host":"1.2.3.4","port":22,"username":"root","auth_type":"password"}""")
+        assertEquals(TunnelProtocol.SSH, legacySsh.protocol)
+        assertNull(legacySsh.vless)
+    }
+
+    @Test
+    fun profileVlessLegacyAndSecretsAndDnsIpv6AndShareVless() {
+        val vlessProfile = Profile(
+            id = "vp-1",
+            name = "NL XHTTP",
+            host = "203.0.113.20",
+            port = 443,
+            protocol = TunnelProtocol.VLESS,
+            vless = VlessConfigDTO(network = "xhttp", security = "reality", sni = "www.asus.com", publicKey = "pk"),
+        )
+        assertTrue(vlessProfile.isVless())
+        assertEquals("VLESS (REALITY) • 203.0.113.20:443", vlessProfile.displaySummary())
+        val vpJson = vlessProfile.toJson()
+        assertFalse(vpJson.has("vless_uuid"))
+        assertEquals(vlessProfile, Profile.fromJson(vpJson))
+
+        val legacyProfile = Profile.fromJson(JSONObject("""{"id":"sp-1","name":"Old SSH","host":"1.1.1.1","port":22,"username":"root"}"""))
+        assertEquals(TunnelProtocol.SSH, legacyProfile.protocol)
+        assertFalse(legacyProfile.isVless())
+        assertEquals("root@1.1.1.1:22", legacyProfile.displaySummary())
+
+        val secrets = ProfileSecrets(vlessUuid = "11111111-2222-4333-8444-555555555555")
+        val secretsJson = secrets.toJson()
+        assertEquals("11111111-2222-4333-8444-555555555555", secretsJson.getString("vless_uuid"))
+        assertEquals(secrets, ProfileSecrets.fromJson(secretsJson))
+
+        val dualPlan = VPNPlanDTO.fromJsonString(
+            """{"tun_ipv4_addr":"198.18.0.1","tun_ipv4_prefix":15,"tun_ipv6_addr":"fd98:18::1","tun_ipv6_prefix":64,"dns_ipv4":"198.18.0.2","dns_ipv6":"fd98:18::2","mtu":1400,"routes":[]}""",
+        )
+        assertEquals("fd98:18::2", dualPlan.dnsIpv6)
+        assertEquals(dualPlan, VPNPlanDTO.fromJson(dualPlan.toJson()))
+
+        val vlessMeta = ShareLinkMetaDTO.fromJsonString(
+            """{"version":1,"mode":"plain","has_host_key":false,"protocol":"vless","name":"Paris","host":"203.0.113.10","port":443}""",
+        )
+        assertEquals(TunnelProtocol.VLESS, vlessMeta.protocol)
+        assertEquals("Paris", vlessMeta.name)
+        assertEquals("203.0.113.10", vlessMeta.host)
+        assertEquals(443, vlessMeta.port)
+
+        val vlessPayload = SharePayloadDTO(
+            name = "Paris",
+            host = "203.0.113.10",
+            port = 443,
+            mode = ShareMode.PLAIN,
+            protocol = TunnelProtocol.VLESS,
+            vlessUuid = "11111111-2222-4333-8444-555555555555",
+            vless = VlessConfigDTO(network = "tcp", security = "reality", sni = "www.asus.com", publicKey = "pk"),
+        )
+        assertEquals(vlessPayload, SharePayloadDTO.fromJsonString(vlessPayload.toJsonString()))
     }
 }

@@ -9,13 +9,16 @@ import dev.tunssh.android.model.AuthType
 import dev.tunssh.android.model.HostKeyPinDTO
 import dev.tunssh.android.model.HostKeyPromptDTO
 import dev.tunssh.android.model.LogEntryDTO
+import dev.tunssh.android.model.ParsedVlessDTO
 import dev.tunssh.android.model.Profile
 import dev.tunssh.android.model.ProfileSecrets
 import dev.tunssh.android.model.ShareHostKeyDTO
 import dev.tunssh.android.model.ShareLinkMetaDTO
 import dev.tunssh.android.model.SharePayloadDTO
 import dev.tunssh.android.model.StatusDTO
+import dev.tunssh.android.model.TunnelProtocol
 import dev.tunssh.android.model.TunnelState
+import dev.tunssh.android.model.VlessConfigDTO
 import dev.tunssh.android.vpn.VpnController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -82,29 +85,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         privateKey: String,
         keyPassphrase: String,
         bypassIranLan: Boolean,
+        protocol: String = TunnelProtocol.SSH,
+        vlessUuid: String = "",
+        vlessConfig: VlessConfigDTO? = null,
         onComplete: (Profile) -> Unit = {},
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             val existing = existingId?.let { repository.getProfile(it) }
             val existingSecrets = existingId?.let { repository.loadSecrets(it) } ?: ProfileSecrets()
+            val normalizedProtocol = if (protocol.equals(TunnelProtocol.VLESS, ignoreCase = true)) {
+                TunnelProtocol.VLESS
+            } else {
+                TunnelProtocol.SSH
+            }
+            val isVless = normalizedProtocol == TunnelProtocol.VLESS
 
-            val nextSecrets = when (authType) {
-                AuthType.KEY -> ProfileSecrets(
+            val nextSecrets = if (isVless) {
+                ProfileSecrets(
                     password = existingSecrets.password,
-                    privateKey = if (privateKey.isNotBlank()) privateKey else existingSecrets.privateKey,
-                    keyPassphrase = if (keyPassphrase.isNotEmpty() || privateKey.isNotBlank()) {
-                        keyPassphrase
-                    } else {
-                        existingSecrets.keyPassphrase
-                    },
-                )
-                else -> ProfileSecrets(
-                    password = if (password.isNotEmpty() || existing == null) password else existingSecrets.password,
                     privateKey = existingSecrets.privateKey,
                     keyPassphrase = existingSecrets.keyPassphrase,
+                    vlessUuid = if (vlessUuid.isNotBlank()) vlessUuid.trim() else existingSecrets.vlessUuid,
                 )
+            } else {
+                when (authType) {
+                    AuthType.KEY -> ProfileSecrets(
+                        password = existingSecrets.password,
+                        privateKey = if (privateKey.isNotBlank()) privateKey else existingSecrets.privateKey,
+                        keyPassphrase = if (keyPassphrase.isNotEmpty() || privateKey.isNotBlank()) {
+                            keyPassphrase
+                        } else {
+                            existingSecrets.keyPassphrase
+                        },
+                        vlessUuid = existingSecrets.vlessUuid,
+                    )
+                    else -> ProfileSecrets(
+                        password = if (password.isNotEmpty() || existing == null) password else existingSecrets.password,
+                        privateKey = existingSecrets.privateKey,
+                        keyPassphrase = existingSecrets.keyPassphrase,
+                        vlessUuid = existingSecrets.vlessUuid,
+                    )
+                }
             }
 
+            val protocolChanged = existing != null && !existing.protocol.equals(normalizedProtocol, ignoreCase = true)
             val hostOrPortChanged = existing != null &&
                 (existing.host != host.trim() || existing.port != port)
 
@@ -114,10 +138,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     name = name,
                     host = host,
                     port = port,
-                    username = username,
-                    authType = authType,
+                    username = if (isVless) "" else username,
+                    authType = if (isVless) AuthType.PASSWORD else authType,
                     bypassIranLan = bypassIranLan,
-                    pinnedHostKey = if (hostOrPortChanged) null else existing?.pinnedHostKey,
+                    pinnedHostKey = if (isVless || protocolChanged || hostOrPortChanged) null else existing?.pinnedHostKey,
+                    protocol = normalizedProtocol,
+                    vless = if (isVless) (vlessConfig ?: VlessConfigDTO()) else null,
                 ),
                 secrets = nextSecrets,
             )
@@ -221,6 +247,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    suspend fun parseVlessUri(uri: String): ParsedVlessDTO = withContext(Dispatchers.IO) {
+        VpnController.parseVlessUri(uri)
+    }
+
     suspend fun inspectShareLink(link: String): ShareLinkMetaDTO = withContext(Dispatchers.IO) {
         VpnController.inspectShareLink(link)
     }
@@ -233,22 +263,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val profile = repository.getProfile(profileId)
             ?: throw IllegalArgumentException("Profile not found")
         val secrets = repository.loadSecrets(profileId)
-        val secret = when (profile.authType) {
-            AuthType.KEY -> secrets.privateKey
-            else -> secrets.password
+        val payload = if (profile.isVless()) {
+            SharePayloadDTO(
+                name = profile.name,
+                host = profile.host,
+                port = profile.port,
+                protocol = TunnelProtocol.VLESS,
+                vlessUuid = secrets.vlessUuid,
+                vless = profile.vless ?: VlessConfigDTO(),
+            )
+        } else {
+            val secret = when (profile.authType) {
+                AuthType.KEY -> secrets.privateKey
+                else -> secrets.password
+            }
+            SharePayloadDTO(
+                name = profile.name,
+                host = profile.host,
+                port = profile.port,
+                user = profile.username,
+                authType = profile.authType,
+                secret = secret,
+                keyPassphrase = if (profile.authType == AuthType.KEY) secrets.keyPassphrase else "",
+                hostKey = profile.pinnedHostKey?.let {
+                    ShareHostKeyDTO(alg = it.algorithm, sha256 = it.sha256)
+                },
+                protocol = TunnelProtocol.SSH,
+            )
         }
-        val payload = SharePayloadDTO(
-            name = profile.name,
-            host = profile.host,
-            port = profile.port,
-            user = profile.username,
-            authType = profile.authType,
-            secret = secret,
-            keyPassphrase = if (profile.authType == AuthType.KEY) secrets.keyPassphrase else "",
-            hostKey = profile.pinnedHostKey?.let {
-                ShareHostKeyDTO(alg = it.algorithm, sha256 = it.sha256)
-            },
-        )
         VpnController.encodeShareLink(payload, passphrase, allowPlain)
     }
 
@@ -258,28 +300,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         allowPlain: Boolean,
     ): Profile = withContext(Dispatchers.IO) {
         val payload = VpnController.decodeShareLink(link, passphrase, allowPlain)
-        val secrets = when (payload.authType) {
-            AuthType.KEY -> ProfileSecrets(
-                privateKey = payload.secret,
-                keyPassphrase = payload.keyPassphrase,
+        val saved = if (payload.protocol.equals(TunnelProtocol.VLESS, ignoreCase = true)) {
+            repository.saveProfile(
+                profile = Profile(
+                    id = "",
+                    name = payload.name.ifBlank { "${payload.host}:${payload.port}" },
+                    host = payload.host,
+                    port = payload.port,
+                    username = "",
+                    authType = AuthType.PASSWORD,
+                    bypassIranLan = true,
+                    protocol = TunnelProtocol.VLESS,
+                    vless = payload.vless ?: VlessConfigDTO(),
+                ),
+                secrets = ProfileSecrets(vlessUuid = payload.vlessUuid),
             )
-            else -> ProfileSecrets(password = payload.secret)
+        } else {
+            val secrets = when (payload.authType) {
+                AuthType.KEY -> ProfileSecrets(
+                    privateKey = payload.secret,
+                    keyPassphrase = payload.keyPassphrase,
+                )
+                else -> ProfileSecrets(password = payload.secret)
+            }
+            repository.saveProfile(
+                profile = Profile(
+                    id = "",
+                    name = payload.name.ifBlank { "${payload.host}:${payload.port}" },
+                    host = payload.host,
+                    port = payload.port,
+                    username = payload.user,
+                    authType = payload.authType,
+                    bypassIranLan = true,
+                    pinnedHostKey = payload.hostKey?.let {
+                        HostKeyPinDTO(algorithm = it.alg, sha256 = it.sha256)
+                    },
+                    protocol = TunnelProtocol.SSH,
+                ),
+                secrets = secrets,
+            )
         }
-        val saved = repository.saveProfile(
-            profile = Profile(
-                id = "",
-                name = payload.name.ifBlank { "${payload.host}:${payload.port}" },
-                host = payload.host,
-                port = payload.port,
-                username = payload.user,
-                authType = payload.authType,
-                bypassIranLan = true,
-                pinnedHostKey = payload.hostKey?.let {
-                    HostKeyPinDTO(algorithm = it.alg, sha256 = it.sha256)
-                },
-            ),
-            secrets = secrets,
-        )
         val updatedSettings = repository.updateSettings { it.copy(selectedProfileId = saved.id) }
         _profiles.value = repository.listProfiles()
         _settings.value = updatedSettings
@@ -304,8 +364,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setPendingDeepLink(uri: String?) {
-        if (!uri.isNullOrBlank() && uri.startsWith("sshtun://", ignoreCase = true)) {
-            _pendingDeepLink.value = uri
+        if (!uri.isNullOrBlank()) {
+            val trimmed = uri.trim()
+            if (trimmed.startsWith("sshtun://", ignoreCase = true) ||
+                trimmed.startsWith("vless://", ignoreCase = true)
+            ) {
+                _pendingDeepLink.value = trimmed
+            }
         }
     }
 

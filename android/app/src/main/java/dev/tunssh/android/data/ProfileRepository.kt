@@ -164,6 +164,9 @@ class ProfileRepository(context: Context) {
             bypassIranLan = profile.bypassIranLan,
             enableIpv6 = settings.enableIpv6,
             upstreamDns = upstreamDns,
+            protocol = profile.protocol,
+            vlessUuid = secrets.vlessUuid,
+            vless = profile.vless,
         )
     }
 

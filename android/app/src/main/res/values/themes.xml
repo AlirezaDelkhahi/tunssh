@@ -8,5 +8,5 @@
         <item name="android:windowLightStatusBar">false</item>
     </style>
 
-    <color name="tunssh_bg_canvas">#0B0F17</color>
+    <color name="tunssh_bg_canvas">#0B111E</color>
 </resources>

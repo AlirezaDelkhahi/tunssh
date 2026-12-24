@@ -15,24 +15,41 @@ import (
 	"time"
 
 	"github.com/AlirezaDelkhahi/tunssh/internal/dns"
+	"github.com/AlirezaDelkhahi/tunssh/internal/profile"
 	"github.com/AlirezaDelkhahi/tunssh/internal/splitroute"
 	"github.com/AlirezaDelkhahi/tunssh/internal/sshclient"
 	"github.com/AlirezaDelkhahi/tunssh/internal/tun"
+	"github.com/AlirezaDelkhahi/tunssh/internal/vless"
 )
 
 const (
-	defaultStatsInterval    = 1 * time.Second
-	defaultStopTimeout      = 5 * time.Second
-	defaultResolveTimeout   = 4 * time.Second
-	perTargetResolveTimeout = 2500 * time.Millisecond
-	defaultMobileBypassDNS  = "178.22.122.100:53"
-	defaultMobileIfaceName  = "tun0"
-	defaultRTTProbeTimeout  = 4 * time.Second
-	defaultPeerResolveDNS1  = "1.1.1.1:53"
-	defaultPeerResolveDNS2  = "8.8.8.8:53"
+	defaultStatsInterval     = 1 * time.Second
+	defaultStopTimeout       = 5 * time.Second
+	defaultSwitchStopTimeout = 2 * time.Second
+	defaultResolveTimeout    = 4 * time.Second
+	perTargetResolveTimeout  = 2500 * time.Millisecond
+	defaultMobileBypassDNS   = "178.22.122.100:53"
+	defaultMobileIfaceName   = "tun0"
+	defaultRTTProbeTimeout   = 4 * time.Second
+	defaultPeerResolveDNS1   = "1.1.1.1:53"
+	defaultPeerResolveDNS2   = "8.8.8.8:53"
 )
 
-// Engine orchestrates the SSH tunnel, embedded DNS server, and FD-backed TUN runner
+type normalizedSnapshot struct {
+	Protocol    profile.Protocol
+	State       string
+	ProfileID   string
+	Host        string
+	Port        int
+	Attempt     int
+	RTTMs       int64
+	RxBytes     uint64
+	TxBytes     uint64
+	ConnectedAt time.Time
+	LastError   *errorDTO
+}
+
+// Engine orchestrates the SSH or VLESS tunnel, embedded DNS server, and FD-backed TUN runner
 // for Android via gomobile without touching OS netlink or desktop dependencies.
 type Engine struct {
 	listener EventListener
@@ -40,6 +57,7 @@ type Engine struct {
 	logs     *logBuffer
 	logger   *slog.Logger
 	ssh      *sshclient.Client
+	vless    *vless.Client
 
 	teardownMu   sync.Mutex
 	bypassSyncMu sync.Mutex
@@ -51,6 +69,10 @@ type Engine struct {
 	lifecycleCancel  context.CancelFunc
 	stopRequested    bool
 	protector        SocketProtector
+	activeProtocol   profile.Protocol
+	enableUDP        bool
+	blockUDP443      bool
+	lastStatusErr    *errorDTO
 	lastProfileID    string
 	bypassIranLAN    bool
 	enableIPv6       bool
@@ -86,32 +108,47 @@ func NewEngine(listener EventListener) *Engine {
 	})
 
 	eng := &Engine{
-		listener: listener,
-		scrubber: scrubber,
-		logs:     logs,
-		logger:   slog.New(handler),
-		ssh:      sshclient.NewClient(),
+		listener:       listener,
+		scrubber:       scrubber,
+		logs:           logs,
+		logger:         slog.New(handler),
+		ssh:            sshclient.NewClient(),
+		vless:          vless.NewClient(),
+		activeProtocol: profile.ProtocolSSH,
 	}
 
 	eng.ssh.Subscribe(func(snap sshclient.EngineSnapshot) {
 		eng.handleSSHSnapshot(snap)
 	})
+	eng.vless.Subscribe(func(snap vless.Snapshot) {
+		eng.handleVLESSSnapshot(snap)
+	})
 
 	return eng
 }
 
-// ConnectSsh validates configJSON, scrubs secrets, resolves the peer IP using protected sockets,
-// and establishes the TOFU-verified SSH session.
+// ConnectSsh is a backwards-compatible alias for Connect.
 func (e *Engine) ConnectSsh(configJSON string, protector SocketProtector) error {
+	return e.Connect(configJSON, protector)
+}
+
+// Connect validates configJSON, scrubs secrets, resolves the peer IP using protected sockets,
+// and establishes the SSH or VLESS tunnel session.
+func (e *Engine) Connect(configJSON string, protector SocketProtector) error {
 	var cfg connectConfigDTO
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
 		return fmt.Errorf("mobile: invalid connect config JSON: %w", err)
 	}
 
+	proto := profile.Protocol(strings.ToLower(strings.TrimSpace(cfg.Protocol)))
+	if proto == "" {
+		proto = profile.ProtocolSSH
+	}
 	cfg.ProfileID = strings.TrimSpace(cfg.ProfileID)
 	cfg.Host = strings.TrimSpace(cfg.Host)
 	cfg.Username = strings.TrimSpace(cfg.Username)
 	cfg.AuthType = strings.TrimSpace(cfg.AuthType)
+	cfg.VLESSUUID = strings.TrimSpace(cfg.VLESSUUID)
 
 	if cfg.Host == "" {
 		return errors.New("mobile: host must not be empty")
@@ -119,15 +156,34 @@ func (e *Engine) ConnectSsh(configJSON string, protector SocketProtector) error 
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		return fmt.Errorf("mobile: invalid port %d", cfg.Port)
 	}
-	if cfg.Username == "" {
-		return errors.New("mobile: username must not be empty")
-	}
-	if cfg.AuthType != string(sshclient.AuthPassword) && cfg.AuthType != string(sshclient.AuthKey) {
-		return fmt.Errorf("mobile: unsupported auth_type %q", cfg.AuthType)
+
+	var (
+		enableUDP   bool
+		blockUDP443 bool
+	)
+	switch proto {
+	case profile.ProtocolSSH:
+		if cfg.Username == "" {
+			return errors.New("mobile: username must not be empty")
+		}
+		if cfg.AuthType != string(sshclient.AuthPassword) && cfg.AuthType != string(sshclient.AuthKey) {
+			return fmt.Errorf("mobile: unsupported auth_type %q", cfg.AuthType)
+		}
+	case profile.ProtocolVLESS:
+		if cfg.VLESSUUID == "" {
+			return errors.New("mobile: vless_uuid must not be empty")
+		}
+		if cfg.VLESS == nil {
+			return errors.New("mobile: vless config must not be nil")
+		}
+		enableUDP = cfg.VLESS.EnableUDP
+		blockUDP443 = vless.ShouldBlockUDP443(*cfg.VLESS)
+	default:
+		return fmt.Errorf("mobile: unsupported protocol %q", cfg.Protocol)
 	}
 
 	// Register secrets before any logging or dialing.
-	e.scrubber.setSecrets([]string{cfg.Password, cfg.PrivateKey, cfg.KeyPassphrase})
+	e.scrubber.setSecrets([]string{cfg.Password, cfg.PrivateKey, cfg.KeyPassphrase, cfg.VLESSUUID})
 
 	// Cancel any prior session, wait for in-flight TUN transitions/background teardowns, and tear down TUN/DNS.
 	e.mu.Lock()
@@ -149,6 +205,10 @@ func (e *Engine) ConnectSsh(configJSON string, protector SocketProtector) error 
 	e.lifecycleCancel = lifecycleCancel
 	e.stopRequested = false
 	e.protector = protector
+	e.activeProtocol = proto
+	e.enableUDP = enableUDP
+	e.blockUDP443 = blockUDP443
+	e.lastStatusErr = nil
 	e.lastProfileID = cfg.ProfileID
 	e.bypassIranLAN = cfg.BypassIranLAN
 	e.enableIPv6 = cfg.EnableIPv6
@@ -160,10 +220,67 @@ func (e *Engine) ConnectSsh(configJSON string, protector SocketProtector) error 
 	e.lastTxRate = 0
 	e.mu.Unlock()
 
+	// Ensure the inactive protocol engine has no lingering connection or background probe.
+	disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), defaultSwitchStopTimeout)
+	if proto == profile.ProtocolVLESS {
+		_ = e.ssh.Disconnect(disconnectCtx)
+	} else {
+		_ = e.vless.Disconnect(disconnectCtx)
+	}
+	disconnectCancel()
+
 	resolvedIP, err := resolvePeerIP(lifecycleCtx, cfg.Host, normalizedDNS, protector)
 	if err != nil {
-		e.logger.Error("Failed to resolve SSH host", "host", cfg.Host, "error", err)
+		e.logger.Error("Failed to resolve tunnel host", "protocol", proto, "host", cfg.Host, "error", err)
 		return err
+	}
+
+	if proto == profile.ProtocolVLESS {
+		vlessCfg := vless.ConnectConfig{
+			ProfileID:   cfg.ProfileID,
+			Host:        cfg.Host,
+			DialHost:    resolvedIP,
+			Port:        cfg.Port,
+			UUID:        cfg.VLESSUUID,
+			VLESS:       *cfg.VLESS,
+			DialControl: protectControl(protector),
+		}
+		e.logger.Info("Connecting VLESS tunnel",
+			"profile_id", cfg.ProfileID,
+			"host", cfg.Host,
+			"port", cfg.Port,
+			"network", cfg.VLESS.Network,
+			"security", cfg.VLESS.Security,
+			"enable_udp", enableUDP,
+			"block_udp_443", blockUDP443,
+		)
+		if err := e.vless.Connect(lifecycleCtx, vlessCfg); err != nil {
+			mapped := vless.MapError(err)
+			if mapped != nil {
+				e.mu.Lock()
+				e.lastStatusErr = &errorDTO{
+					Code:       mapped.Code,
+					Message:    e.scrubber.scrub(mapped.Message),
+					ActionHint: e.scrubber.scrub(mapped.ActionHint),
+					Retryable:  mapped.Retryable,
+				}
+				e.mu.Unlock()
+			}
+			e.logger.Error("VLESS connection failed", "host", cfg.Host, "port", cfg.Port, "error", e.scrubber.scrub(err.Error()))
+			e.emitStatus()
+			return err
+		}
+		e.logger.Info("VLESS tunnel connected",
+			"profile_id", cfg.ProfileID,
+			"host", cfg.Host,
+			"port", cfg.Port,
+			"network", cfg.VLESS.Network,
+			"security", cfg.VLESS.Security,
+			"enable_udp", enableUDP,
+			"block_udp_443", blockUDP443,
+		)
+		e.emitStatus()
+		return nil
 	}
 
 	var pinned *sshclient.HostKeyPin
@@ -218,12 +335,6 @@ func (e *Engine) AttachTun(tunFD int32) error {
 		return fmt.Errorf("mobile: invalid tun fd %d", tunFD)
 	}
 
-	snap := e.ssh.Snapshot()
-	if snap.State != sshclient.StateConnected {
-		closeUnusedFD()
-		return errors.New("mobile: SSH tunnel must be connected before attaching TUN")
-	}
-
 	e.mu.Lock()
 	if e.stopRequested || e.lifecycleCtx == nil || e.lifecycleCtx.Err() != nil {
 		e.mu.Unlock()
@@ -235,11 +346,23 @@ func (e *Engine) AttachTun(tunFD int32) error {
 		closeUnusedFD()
 		return errors.New("mobile: TUN is already attached or transitioning")
 	}
+	proto := e.activeProtocol
+	if proto == "" {
+		proto = profile.ProtocolSSH
+	}
+	activeDialer, connected := e.activeDialerForProtocol(proto)
+	if !connected {
+		e.mu.Unlock()
+		closeUnusedFD()
+		return errors.New("mobile: tunnel must be connected before attaching TUN")
+	}
 	e.tunTransitioning = true
 	e.tunOpWG.Add(1)
 	protector := e.protector
 	bypassIranLAN := e.bypassIranLAN
 	enableIPv6 := e.enableIPv6
+	enableUDP := e.enableUDP
+	blockUDP443 := e.blockUDP443
 	upstreamDNS := slices.Clone(e.upstreamDNS)
 	lifecycleCtx := e.lifecycleCtx
 	e.mu.Unlock()
@@ -262,7 +385,7 @@ func (e *Engine) AttachTun(tunFD int32) error {
 	dnsRunCtx, dnsRunCancel := context.WithCancel(lifecycleCtx)
 	dnsCfg := dns.DNSConfig{
 		ListenAddr:      dns.DefaultListenAddr,
-		TunnelDialer:    e.ssh,
+		TunnelDialer:    activeDialer,
 		BypassDialer:    protectedBypassDialer{protector: protector},
 		BypassUpstreams: normalizeBypassUpstreams(upstreamDNS),
 		BypassIranLAN:   bypassIranLAN,
@@ -281,7 +404,9 @@ func (e *Engine) AttachTun(tunFD int32) error {
 		IPv6CIDR:      splitroute.TUNIPv6CIDR,
 		EnableIPv6:    enableIPv6,
 		BlockIPv6Data: enableIPv6,
-		TunnelDialer:  e.ssh,
+		EnableUDP:     enableUDP,
+		BlockUDP443:   blockUDP443,
+		TunnelDialer:  activeDialer,
 		DNSUDPAddr:    dnsSrv.UDPAddr(),
 		DNSTCPAddr:    dnsSrv.TCPAddr(),
 	}
@@ -294,7 +419,8 @@ func (e *Engine) AttachTun(tunFD int32) error {
 		return fmt.Errorf("mobile: start FD TUN runner: %w", err)
 	}
 
-	if lifecycleCtx.Err() != nil || e.ssh.Snapshot().State != sshclient.StateConnected {
+	_, stillConnected := e.activeDialerForProtocol(proto)
+	if lifecycleCtx.Err() != nil || !stillConnected {
 		stopCtx, cancel := context.WithTimeout(context.Background(), defaultStopTimeout)
 		_ = tunRunner.Stop(stopCtx)
 		_ = dnsSrv.Stop(stopCtx)
@@ -377,7 +503,14 @@ func (e *Engine) ReplaceTun(tunFD int32) error {
 	oldRunner := e.tunRunner
 	dnsUDP := e.dnsSrv.UDPAddr()
 	dnsTCP := e.dnsSrv.TCPAddr()
+	proto := e.activeProtocol
+	if proto == "" {
+		proto = profile.ProtocolSSH
+	}
+	activeDialer, _ := e.activeDialerForProtocol(proto)
 	enableIPv6 := e.enableIPv6
+	enableUDP := e.enableUDP
+	blockUDP443 := e.blockUDP443
 	lifecycleCtx := e.lifecycleCtx
 	e.mu.Unlock()
 
@@ -403,7 +536,9 @@ func (e *Engine) ReplaceTun(tunFD int32) error {
 		IPv6CIDR:      splitroute.TUNIPv6CIDR,
 		EnableIPv6:    enableIPv6,
 		BlockIPv6Data: enableIPv6,
-		TunnelDialer:  e.ssh,
+		EnableUDP:     enableUDP,
+		BlockUDP443:   blockUDP443,
+		TunnelDialer:  activeDialer,
 		DNSUDPAddr:    dnsUDP,
 		DNSTCPAddr:    dnsTCP,
 	}
@@ -470,6 +605,10 @@ func (e *Engine) NotifyNetworkChanged(upstreamDnsJSON string) error {
 	e.upstreamDNS = slices.Clone(normalized)
 	dnsSrv := e.dnsSrv
 	lifecycleCtx := e.lifecycleCtx
+	proto := e.activeProtocol
+	if proto == "" {
+		proto = profile.ProtocolSSH
+	}
 	e.mu.Unlock()
 
 	if dnsSrv != nil {
@@ -478,14 +617,29 @@ func (e *Engine) NotifyNetworkChanged(upstreamDnsJSON string) error {
 		}
 	}
 
-	if lifecycleCtx != nil && lifecycleCtx.Err() == nil && e.ssh.Snapshot().State == sshclient.StateConnected {
-		go func(ctx context.Context) {
-			rttCtx, cancel := context.WithTimeout(ctx, defaultRTTProbeTimeout)
-			defer cancel()
-			if _, err := e.ssh.MeasureRTT(rttCtx); err == nil {
-				e.emitStatus()
+	if lifecycleCtx != nil && lifecycleCtx.Err() == nil {
+		switch proto {
+		case profile.ProtocolVLESS:
+			if e.vless.Snapshot().State == vless.StateConnected {
+				go func(ctx context.Context) {
+					rttCtx, cancel := context.WithTimeout(ctx, defaultRTTProbeTimeout)
+					defer cancel()
+					if _, err := e.vless.MeasureRTT(rttCtx); err == nil {
+						e.emitStatus()
+					}
+				}(lifecycleCtx)
 			}
-		}(lifecycleCtx)
+		default:
+			if e.ssh.Snapshot().State == sshclient.StateConnected {
+				go func(ctx context.Context) {
+					rttCtx, cancel := context.WithTimeout(ctx, defaultRTTProbeTimeout)
+					defer cancel()
+					if _, err := e.ssh.MeasureRTT(rttCtx); err == nil {
+						e.emitStatus()
+					}
+				}(lifecycleCtx)
+			}
+		}
 	}
 
 	e.logger.Info("Network change processed", "upstream_dns_count", len(normalized))
@@ -529,6 +683,9 @@ func (e *Engine) Stop() error {
 	if err := e.ssh.Disconnect(stopCtx); err != nil {
 		errs = append(errs, fmt.Errorf("mobile: disconnect SSH: %w", err))
 	}
+	if err := e.vless.Disconnect(stopCtx); err != nil {
+		errs = append(errs, fmt.Errorf("mobile: disconnect VLESS: %w", err))
+	}
 
 	e.logger.Info("Mobile tunnel stopped")
 	e.scrubber.setSecrets(nil)
@@ -539,7 +696,7 @@ func (e *Engine) Stop() error {
 
 // StatusJson returns the current tunnel status serialized as JSON.
 func (e *Engine) StatusJson() string {
-	dto := e.buildStatusDTO(e.ssh.Snapshot(), false)
+	dto := e.buildStatusDTO(e.activeSnapshot(), false)
 	b, err := json.Marshal(dto)
 	if err != nil {
 		return "{}"
@@ -633,13 +790,96 @@ func (e *Engine) statsTickerLoop(ctx context.Context, done chan struct{}) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			dto := e.buildStatusDTO(e.ssh.Snapshot(), true)
+			dto := e.buildStatusDTO(e.activeSnapshot(), true)
 			e.emitStatusDTO(dto)
 		}
 	}
 }
 
+func (e *Engine) activeDialerForProtocol(proto profile.Protocol) (tun.Dialer, bool) {
+	if proto == profile.ProtocolVLESS {
+		return e.vless, e.vless.Snapshot().State == vless.StateConnected
+	}
+	return e.ssh, e.ssh.Snapshot().State == sshclient.StateConnected
+}
+
+func (e *Engine) activeSnapshot() normalizedSnapshot {
+	e.mu.Lock()
+	proto := e.activeProtocol
+	e.mu.Unlock()
+	if proto == profile.ProtocolVLESS {
+		return e.normalizeVLESSSnapshot(e.vless.Snapshot())
+	}
+	return e.normalizeSSHSnapshot(e.ssh.Snapshot())
+}
+
+func (e *Engine) normalizeSSHSnapshot(snap sshclient.EngineSnapshot) normalizedSnapshot {
+	var lastErr *errorDTO
+	if snap.LastError != nil {
+		lastErr = &errorDTO{
+			Code:       snap.LastError.Code,
+			Message:    e.scrubber.scrub(snap.LastError.Message),
+			ActionHint: e.scrubber.scrub(snap.LastError.ActionHint),
+			Retryable:  snap.LastError.Retryable,
+		}
+	}
+	return normalizedSnapshot{
+		Protocol:    profile.ProtocolSSH,
+		State:       string(snap.State),
+		ProfileID:   snap.ProfileID,
+		Host:        snap.Host,
+		Port:        snap.Port,
+		Attempt:     snap.Attempt,
+		RTTMs:       snap.RTTMs,
+		RxBytes:     snap.RxBytes,
+		TxBytes:     snap.TxBytes,
+		ConnectedAt: snap.ConnectedAt,
+		LastError:   lastErr,
+	}
+}
+
+func (e *Engine) normalizeVLESSSnapshot(snap vless.Snapshot) normalizedSnapshot {
+	var lastErr *errorDTO
+	if snap.LastError != nil {
+		lastErr = &errorDTO{
+			Code:       snap.LastError.Code,
+			Message:    e.scrubber.scrub(snap.LastError.Message),
+			ActionHint: e.scrubber.scrub(snap.LastError.ActionHint),
+			Retryable:  snap.LastError.Retryable,
+		}
+	}
+	return normalizedSnapshot{
+		Protocol:    profile.ProtocolVLESS,
+		State:       string(snap.State),
+		ProfileID:   snap.ProfileID,
+		Host:        snap.Host,
+		Port:        snap.Port,
+		Attempt:     snap.Attempt,
+		RTTMs:       snap.RTTMs,
+		RxBytes:     snap.RxBytes,
+		TxBytes:     snap.TxBytes,
+		ConnectedAt: snap.ConnectedAt,
+		LastError:   lastErr,
+	}
+}
+
 func (e *Engine) handleSSHSnapshot(snap sshclient.EngineSnapshot) {
+	e.mu.Lock()
+	activeProto := e.activeProtocol
+	if activeProto == "" {
+		activeProto = profile.ProtocolSSH
+	}
+	e.mu.Unlock()
+	if activeProto != profile.ProtocolSSH {
+		return
+	}
+
+	if snap.State == sshclient.StateConnected {
+		e.mu.Lock()
+		e.lastStatusErr = nil
+		e.mu.Unlock()
+	}
+
 	if snap.State == sshclient.StateError {
 		e.mu.Lock()
 		shouldTeardown := (e.tunAttached || e.tunTransitioning) && !e.stopRequested
@@ -695,11 +935,55 @@ func (e *Engine) handleSSHSnapshot(snap sshclient.EngineSnapshot) {
 		}
 	}
 
-	e.emitStatusDTO(e.buildStatusDTO(snap, false))
+	e.emitStatusDTO(e.buildStatusDTO(e.normalizeSSHSnapshot(snap), false))
+}
+
+func (e *Engine) handleVLESSSnapshot(snap vless.Snapshot) {
+	e.mu.Lock()
+	activeProto := e.activeProtocol
+	e.mu.Unlock()
+	if activeProto != profile.ProtocolVLESS {
+		return
+	}
+
+	if snap.State == vless.StateConnected {
+		e.mu.Lock()
+		e.lastStatusErr = nil
+		e.mu.Unlock()
+	}
+
+	if snap.State == vless.StateError {
+		e.mu.Lock()
+		shouldTeardown := (e.tunAttached || e.tunTransitioning) && !e.stopRequested
+		if shouldTeardown {
+			if e.lifecycleCancel != nil {
+				e.lifecycleCancel()
+			}
+			e.bgTeardownWG.Add(1)
+		}
+		e.mu.Unlock()
+
+		if shouldTeardown {
+			go func() {
+				defer e.bgTeardownWG.Done()
+				e.tunOpWG.Wait()
+				if err := e.teardownTUNAndDNS(); err != nil {
+					e.logger.Warn("Failed to tear down TUN after VLESS runtime error", "error", err)
+				}
+				e.emitStatus()
+			}()
+		}
+	}
+
+	if e.listener == nil {
+		return
+	}
+
+	e.emitStatusDTO(e.buildStatusDTO(e.normalizeVLESSSnapshot(snap), false))
 }
 
 func (e *Engine) emitStatus() {
-	e.emitStatusDTO(e.buildStatusDTO(e.ssh.Snapshot(), false))
+	e.emitStatusDTO(e.buildStatusDTO(e.activeSnapshot(), false))
 }
 
 func (e *Engine) emitStatusDTO(dto statusDTO) {
@@ -713,7 +997,7 @@ func (e *Engine) emitStatusDTO(dto statusDTO) {
 	e.listener.OnStatusChanged(string(b))
 }
 
-func (e *Engine) buildStatusDTO(snap sshclient.EngineSnapshot, updateRates bool) statusDTO {
+func (e *Engine) buildStatusDTO(snap normalizedSnapshot, updateRates bool) statusDTO {
 	e.mu.Lock()
 	tunRunner := e.tunRunner
 	tunAttached := e.tunAttached
@@ -724,6 +1008,14 @@ func (e *Engine) buildStatusDTO(snap sshclient.EngineSnapshot, updateRates bool)
 	}
 	lastRxRate := e.lastRxRate
 	lastTxRate := e.lastTxRate
+	fallbackErr := e.lastStatusErr
+	proto := snap.Protocol
+	if proto == "" {
+		proto = e.activeProtocol
+	}
+	if proto == "" {
+		proto = profile.ProtocolSSH
+	}
 	e.mu.Unlock()
 
 	rxBytes := snap.RxBytes
@@ -738,8 +1030,9 @@ func (e *Engine) buildStatusDTO(snap sshclient.EngineSnapshot, updateRates bool)
 		}
 	}
 
+	isConnected := snap.State == string(sshclient.StateConnected)
 	var rxRate, txRate uint64
-	if snap.State == sshclient.StateConnected {
+	if isConnected {
 		if updateRates {
 			now := time.Now()
 			e.mu.Lock()
@@ -767,22 +1060,19 @@ func (e *Engine) buildStatusDTO(snap sshclient.EngineSnapshot, updateRates bool)
 	}
 
 	var connectedAtUnix int64
-	if snap.State == sshclient.StateConnected && !snap.ConnectedAt.IsZero() {
+	if isConnected && !snap.ConnectedAt.IsZero() {
 		connectedAtUnix = snap.ConnectedAt.Unix()
 	}
 
-	var lastErrDTO *errorDTO
-	if snap.LastError != nil {
-		lastErrDTO = &errorDTO{
-			Code:       snap.LastError.Code,
-			Message:    e.scrubber.scrub(snap.LastError.Message),
-			ActionHint: e.scrubber.scrub(snap.LastError.ActionHint),
-			Retryable:  snap.LastError.Retryable,
-		}
+	lastErrDTO := snap.LastError
+	if lastErrDTO == nil && fallbackErr != nil {
+		cp := *fallbackErr
+		lastErrDTO = &cp
 	}
 
 	return statusDTO{
-		State:           string(snap.State),
+		Protocol:        string(proto),
+		State:           snap.State,
 		ProfileID:       profileID,
 		Attempt:         snap.Attempt,
 		RTTMs:           snap.RTTMs,

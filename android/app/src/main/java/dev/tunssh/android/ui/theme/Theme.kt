@@ -11,20 +11,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 object TunSshColors {
-    val BgCanvas = Color(0xFF0B0F17)
-    val BgSurface = Color(0xFF131A26)
-    val BgElevated = Color(0xFF182232)
-    val BgInset = Color(0xFF0E141F)
-    val BorderSubtle = Color(0xFF1E293B)
+    val BgCanvas = Color(0xFF0B111E)
+    val BgSurface = Color(0xFF131C2E)
+    val BgElevated = Color(0xFF162136)
+    val BgInset = Color(0xFF0E1626)
+    val BorderSubtle = Color(0xFF1E2D45)
     val BorderStrong = Color(0xFF334155)
 
     val TextPrimary = Color(0xFFF8FAFC)
     val TextMuted = Color(0xFF94A3B8)
     val TextSubtle = Color(0xFF64748B)
 
-    val AccentBlue = Color(0xFF3B82F6)
-    val AccentBlueHover = Color(0xFF2563EB)
+    val AccentBlue = Color(0xFF38BDF8)
+    val AccentBlueHover = Color(0xFF0284C7)
     val ConnectedGreen = Color(0xFF22C55E)
+    val ConnectedTeal = Color(0xFF0F766E)
+    val GlowConnected = Color(0xFF0E2421)
+    val GlowIdle = Color(0xFF101D33)
+    val GlowError = Color(0xFF2A1215)
     val WarningAmber = Color(0xFFF59E0B)
     val ErrorRed = Color(0xFFEF4444)
     val DisconnectedSlate = Color(0xFF64748B)
@@ -32,7 +36,7 @@ object TunSshColors {
 
 private val TunSshDarkColorScheme = darkColorScheme(
     primary = TunSshColors.AccentBlue,
-    onPrimary = Color.White,
+    onPrimary = Color(0xFF061321),
     primaryContainer = TunSshColors.AccentBlueHover,
     onPrimaryContainer = TunSshColors.TextPrimary,
     secondary = TunSshColors.ConnectedGreen,

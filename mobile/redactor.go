@@ -21,6 +21,7 @@ const (
 
 var (
 	shareLinkRe     = regexp.MustCompile(`sshtun://[^\s"'<>]+`)
+	vlessLinkRe     = regexp.MustCompile(`(?i)vless://[^\s"'<>]+`)
 	pemPrivateKeyRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 )
 
@@ -94,6 +95,7 @@ func (s *secretScrubber) scrub(input string) string {
 	}
 	out = pemPrivateKeyRe.ReplaceAllString(out, redactedPlaceholder)
 	out = shareLinkRe.ReplaceAllString(out, redactedPlaceholder)
+	out = vlessLinkRe.ReplaceAllString(out, "vless://"+redactedPlaceholder)
 	return out
 }
 

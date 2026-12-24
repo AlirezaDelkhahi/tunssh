@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import dev.tunssh.android.model.Profile
 import dev.tunssh.android.model.ShareLinkMetaDTO
 import dev.tunssh.android.model.ShareMode
+import dev.tunssh.android.model.TunnelProtocol
 import dev.tunssh.android.ui.FormatUtils
 import dev.tunssh.android.ui.QrCodeUtils
 import dev.tunssh.android.ui.theme.TunSshColors
@@ -140,11 +141,12 @@ fun ShareDialog(
             }
             .onFailure { err ->
                 inspectMeta = null
-                inspectError = err.message ?: "Invalid sshtun:// link"
+                inspectError = err.message ?: "Invalid share link"
             }
     }
 
     val selectedProfile = profiles.firstOrNull { it.id == selectedProfileId } ?: profiles.firstOrNull()
+    val isVlessExport = selectedProfile?.isVless() == true
     val strength = FormatUtils.evaluatePassphraseStrength(exportPassphrase)
 
     AlertDialog(
@@ -178,7 +180,7 @@ fun ShareDialog(
                 if (tab == "export") {
                     if (profiles.isEmpty()) {
                         Text(
-                            text = "Create a profile first to export an sshtun://v1/ share link.",
+                            text = "Create a profile first to export an sshtun://v1/ or vless:// share link.",
                             color = TunSshColors.TextMuted,
                         )
                     } else {
@@ -187,7 +189,10 @@ fun ShareDialog(
                             onExpandedChange = { profileDropdownOpen = it },
                         ) {
                             OutlinedTextField(
-                                value = selectedProfile?.let { "${it.name} (${it.host}:${it.port})" }.orEmpty(),
+                                value = selectedProfile?.let {
+                                    val tag = if (it.isVless()) "VLESS" else "SSH"
+                                    "[$tag] ${it.name} (${it.host}:${it.port})"
+                                }.orEmpty(),
                                 onValueChange = {},
                                 readOnly = true,
                                 label = { Text("Profile") },
@@ -203,12 +208,14 @@ fun ShareDialog(
                                 onDismissRequest = { profileDropdownOpen = false },
                             ) {
                                 profiles.forEach { p ->
+                                    val tag = if (p.isVless()) "VLESS" else "SSH"
                                     DropdownMenuItem(
-                                        text = { Text("${p.name} (${p.host}:${p.port})") },
+                                        text = { Text("[$tag] ${p.name} (${p.host}:${p.port})") },
                                         onClick = {
                                             selectedProfileId = p.id
                                             generatedLink = ""
                                             exportError = null
+                                            allowPlainExport = false
                                             profileDropdownOpen = false
                                         },
                                     )
@@ -216,58 +223,7 @@ fun ShareDialog(
                             }
                         }
 
-                        OutlinedTextField(
-                            value = exportPassphrase,
-                            onValueChange = {
-                                exportPassphrase = it
-                                exportError = null
-                            },
-                            label = { Text("Encryption Passphrase") },
-                            placeholder = { Text("Recommended: 12+ characters") },
-                            singleLine = true,
-                            visualTransformation = if (showExportPass) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            trailingIcon = {
-                                IconButton(onClick = { showExportPass = !showExportPass }) {
-                                    Icon(
-                                        imageVector = if (showExportPass) {
-                                            Icons.Rounded.VisibilityOff
-                                        } else {
-                                            Icons.Rounded.Visibility
-                                        },
-                                        contentDescription = "Toggle passphrase visibility",
-                                    )
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-
-                        if (exportPassphrase.isNotEmpty()) {
-                            val strengthColor = when (strength.score) {
-                                1 -> TunSshColors.ErrorRed
-                                2 -> TunSshColors.WarningAmber
-                                3 -> TunSshColors.AccentBlue
-                                else -> TunSshColors.ConnectedGreen
-                            }
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                LinearProgressIndicator(
-                                    progress = { strength.score / 4f },
-                                    color = strengthColor,
-                                    trackColor = TunSshColors.BgInset,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                Text(
-                                    text = "Passphrase strength: ${strength.label}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = strengthColor,
-                                )
-                            }
-                        }
-
-                        if (exportPassphrase.isEmpty()) {
+                        if (isVlessExport) {
                             Surface(
                                 color = TunSshColors.WarningAmber.copy(alpha = 0.1f),
                                 shape = RoundedCornerShape(8.dp),
@@ -286,15 +242,99 @@ fun ShareDialog(
                                     )
                                     Column {
                                         Text(
-                                            text = "Allow unencrypted plain link (unsafe)",
+                                            text = "Export as plaintext vless:// URI",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = TunSshColors.WarningAmber,
                                         )
                                         Text(
-                                            text = "Anyone holding the link can read your SSH credentials.",
+                                            text = "Compatible with desktop tunssh, Xray, and v2rayNG. Anyone with this link can read the UUID and server details.",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = TunSshColors.TextMuted,
                                         )
+                                    }
+                                }
+                            }
+                        } else {
+                            OutlinedTextField(
+                                value = exportPassphrase,
+                                onValueChange = {
+                                    exportPassphrase = it
+                                    exportError = null
+                                },
+                                label = { Text("Encryption Passphrase") },
+                                placeholder = { Text("Recommended: 12+ characters") },
+                                singleLine = true,
+                                visualTransformation = if (showExportPass) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                trailingIcon = {
+                                    IconButton(onClick = { showExportPass = !showExportPass }) {
+                                        Icon(
+                                            imageVector = if (showExportPass) {
+                                                Icons.Rounded.VisibilityOff
+                                            } else {
+                                                Icons.Rounded.Visibility
+                                            },
+                                            contentDescription = "Toggle passphrase visibility",
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            if (exportPassphrase.isNotEmpty()) {
+                                val strengthColor = when (strength.score) {
+                                    1 -> TunSshColors.ErrorRed
+                                    2 -> TunSshColors.WarningAmber
+                                    3 -> TunSshColors.AccentBlue
+                                    else -> TunSshColors.ConnectedGreen
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    LinearProgressIndicator(
+                                        progress = { strength.score / 4f },
+                                        color = strengthColor,
+                                        trackColor = TunSshColors.BgInset,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Text(
+                                        text = "Passphrase strength: ${strength.label}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = strengthColor,
+                                    )
+                                }
+                            }
+
+                            if (exportPassphrase.isEmpty()) {
+                                Surface(
+                                    color = TunSshColors.WarningAmber.copy(alpha = 0.1f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, TunSshColors.WarningAmber.copy(alpha = 0.4f)),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { allowPlainExport = !allowPlainExport }
+                                            .padding(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Checkbox(
+                                            checked = allowPlainExport,
+                                            onCheckedChange = { allowPlainExport = it },
+                                        )
+                                        Column {
+                                            Text(
+                                                text = "Allow unencrypted plain link (unsafe)",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = TunSshColors.WarningAmber,
+                                            )
+                                            Text(
+                                                text = "Anyone holding the link can read your SSH credentials.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = TunSshColors.TextMuted,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -307,7 +347,11 @@ fun ShareDialog(
                                 exportError = null
                                 scope.launch {
                                     runCatching {
-                                        onExport(targetId, exportPassphrase, allowPlainExport)
+                                        if (isVlessExport) {
+                                            onExport(targetId, "", true)
+                                        } else {
+                                            onExport(targetId, exportPassphrase, allowPlainExport)
+                                        }
                                     }.onSuccess { link ->
                                         generatedLink = link
                                     }.onFailure { err ->
@@ -316,11 +360,21 @@ fun ShareDialog(
                                     exportBusy = false
                                 }
                             },
-                            enabled = !exportBusy && (exportPassphrase.isNotEmpty() || allowPlainExport),
+                            enabled = !exportBusy && if (isVlessExport) {
+                                allowPlainExport
+                            } else {
+                                exportPassphrase.isNotEmpty() || allowPlainExport
+                            },
                             modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.buttonColors(containerColor = TunSshColors.AccentBlue),
                         ) {
-                            Text(if (exportBusy) "Generating..." else "Generate sshtun://v1/ Link")
+                            Text(
+                                when {
+                                    exportBusy -> "Generating..."
+                                    isVlessExport -> "Generate vless:// Link"
+                                    else -> "Generate sshtun://v1/ Link"
+                                },
+                            )
                         }
 
                         if (exportError != null) {
@@ -452,8 +506,8 @@ fun ShareDialog(
                             importUri = it
                             importError = null
                         },
-                        label = { Text("Share Link (sshtun://v1/...)") },
-                        placeholder = { Text("sshtun://v1/...") },
+                        label = { Text("Share Link (sshtun:// or vless://)") },
+                        placeholder = { Text("sshtun://v1/... or vless://...") },
                         minLines = 3,
                         maxLines = 5,
                         textStyle = MaterialTheme.typography.bodySmall.copy(
@@ -472,6 +526,7 @@ fun ShareDialog(
 
                     inspectMeta?.let { meta ->
                         val isPlain = meta.mode == ShareMode.PLAIN
+                        val isVlessMeta = meta.protocol.equals(TunnelProtocol.VLESS, ignoreCase = true)
                         Surface(
                             color = if (isPlain) {
                                 TunSshColors.WarningAmber.copy(alpha = 0.12f)
@@ -495,14 +550,26 @@ fun ShareDialog(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                 }
-                                Text(
-                                    text = buildString {
-                                        append(if (isPlain) "Unencrypted plain link" else "Encrypted link (Argon2id + AES-GCM)")
-                                        if (meta.hasHostKey) append(" • Includes pinned host key")
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TunSshColors.TextPrimary,
-                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = when {
+                                            isVlessMeta -> "VLESS • Plaintext URI"
+                                            isPlain -> "Unencrypted plain link"
+                                            else -> "Encrypted link (Argon2id + AES-GCM)"
+                                        } + if (!isVlessMeta && meta.hasHostKey) " • Includes pinned host key" else "",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TunSshColors.TextPrimary,
+                                    )
+                                    if (isVlessMeta && meta.host.isNotBlank()) {
+                                        Text(
+                                            text = "${meta.name.ifBlank { meta.host }} • ${meta.host}:${meta.port}",
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                            ),
+                                            color = TunSshColors.TextMuted,
+                                        )
+                                    }
+                                }
                             }
                         }
 

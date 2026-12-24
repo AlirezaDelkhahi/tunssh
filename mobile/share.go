@@ -7,13 +7,36 @@ import (
 	"strings"
 
 	"github.com/AlirezaDelkhahi/tunssh/internal/crypto"
+	"github.com/AlirezaDelkhahi/tunssh/internal/profile"
 	"github.com/AlirezaDelkhahi/tunssh/internal/splitroute"
+	"github.com/AlirezaDelkhahi/tunssh/internal/vless"
 )
 
-// InspectShareLink inspects an sshtun://v1/ envelope without decrypting its payload
-// and returns a JSON-encoded share-link metadata object.
+// InspectShareLink inspects an sshtun://v1/ or vless:// share link without decrypting
+// its payload and returns a JSON-encoded share-link metadata object.
 func InspectShareLink(link string) (string, error) {
-	meta, err := crypto.InspectShareLink(strings.TrimSpace(link))
+	trimmed := strings.TrimSpace(link)
+	if strings.HasPrefix(strings.ToLower(trimmed), "vless://") {
+		parsed, err := vless.ParseURI(trimmed)
+		if err != nil {
+			return "", err
+		}
+		dto := shareLinkMetaDTO{
+			Version:  1,
+			Mode:     "plain",
+			Protocol: string(profile.ProtocolVLESS),
+			Name:     parsed.Name,
+			Host:     parsed.Host,
+			Port:     parsed.Port,
+		}
+		b, err := json.Marshal(dto)
+		if err != nil {
+			return "", fmt.Errorf("mobile: marshal share link metadata: %w", err)
+		}
+		return string(b), nil
+	}
+
+	meta, err := crypto.InspectShareLink(trimmed)
 	if err != nil {
 		return "", err
 	}
@@ -21,6 +44,7 @@ func InspectShareLink(link string) (string, error) {
 		Version:    meta.Version,
 		Mode:       meta.Mode,
 		HasHostKey: meta.HasHostKey,
+		Protocol:   string(profile.ProtocolSSH),
 	}
 	b, err := json.Marshal(dto)
 	if err != nil {
@@ -29,10 +53,36 @@ func InspectShareLink(link string) (string, error) {
 	return string(b), nil
 }
 
-// DecodeShareLink parses, validates, and optionally decrypts an sshtun://v1/ share link,
-// returning a JSON-encoded share payload object with mode populated.
+// DecodeShareLink parses, validates, and optionally decrypts an sshtun://v1/ or vless:// share link,
+// returning a JSON-encoded share payload object with mode and protocol populated.
 func DecodeShareLink(link, passphrase string, allowPlain bool) (string, error) {
-	payload, mode, err := crypto.DecodeShareLink(strings.TrimSpace(link), crypto.DecodeOptions{
+	trimmed := strings.TrimSpace(link)
+	if strings.HasPrefix(strings.ToLower(trimmed), "vless://") {
+		if !allowPlain {
+			return "", crypto.ErrPlainShareNotAllowed
+		}
+		parsed, err := vless.ParseURI(trimmed)
+		if err != nil {
+			return "", err
+		}
+		cfgCopy := parsed.Config
+		dto := sharePayloadDTO{
+			Protocol:  string(profile.ProtocolVLESS),
+			Name:      parsed.Name,
+			Host:      parsed.Host,
+			Port:      parsed.Port,
+			VLESSUUID: parsed.UUID,
+			VLESS:     &cfgCopy,
+			Mode:      "plain",
+		}
+		b, err := json.Marshal(dto)
+		if err != nil {
+			return "", fmt.Errorf("mobile: marshal share payload: %w", err)
+		}
+		return string(b), nil
+	}
+
+	payload, mode, err := crypto.DecodeShareLink(trimmed, crypto.DecodeOptions{
 		Passphrase:       passphrase,
 		AllowPlainImport: allowPlain,
 	})
@@ -40,6 +90,7 @@ func DecodeShareLink(link, passphrase string, allowPlain bool) (string, error) {
 		return "", err
 	}
 	dto := sharePayloadDTO{
+		Protocol:      string(profile.ProtocolSSH),
 		Name:          payload.Name,
 		Host:          payload.Host,
 		Port:          payload.Port,
@@ -62,13 +113,28 @@ func DecodeShareLink(link, passphrase string, allowPlain bool) (string, error) {
 	return string(b), nil
 }
 
-// EncodeShareLink encodes a JSON share payload object into an sshtun://v1/ share link.
-// Links are encrypted with passphrase unless passphrase is empty and allowPlain is true.
+// EncodeShareLink encodes a JSON share payload object into an sshtun://v1/ or vless:// share link.
+// SSH links are encrypted with passphrase unless passphrase is empty and allowPlain is true.
+// VLESS links are always plaintext vless:// URIs and require allowPlain to be true.
 func EncodeShareLink(payloadJSON, passphrase string, allowPlain bool) (string, error) {
 	var dto sharePayloadDTO
 	if err := json.Unmarshal([]byte(payloadJSON), &dto); err != nil {
 		return "", fmt.Errorf("mobile: invalid share payload JSON: %w", err)
 	}
+	proto := profile.Protocol(strings.ToLower(strings.TrimSpace(dto.Protocol)))
+	if proto == profile.ProtocolVLESS {
+		if !allowPlain {
+			return "", crypto.ErrPlainShareNotAllowed
+		}
+		if dto.VLESS == nil {
+			return "", fmt.Errorf("encode share link: missing vless configuration")
+		}
+		if strings.TrimSpace(dto.VLESSUUID) == "" {
+			return "", fmt.Errorf("encode share link: missing vless_uuid")
+		}
+		return vless.FormatURI(dto.Name, dto.Host, dto.Port, dto.VLESSUUID, *dto.VLESS)
+	}
+
 	payload := crypto.SharePayload{
 		Name:          dto.Name,
 		Host:          dto.Host,
@@ -92,6 +158,26 @@ func EncodeShareLink(payloadJSON, passphrase string, allowPlain bool) (string, e
 		return crypto.EncodePlainShareLink(payload, true)
 	}
 	return "", crypto.ErrPlainShareNotAllowed
+}
+
+// ParseVlessUri parses and validates a vless:// URI and returns a JSON-encoded profile DTO.
+func ParseVlessUri(rawURI string) (string, error) {
+	parsed, err := vless.ParseURI(rawURI)
+	if err != nil {
+		return "", err
+	}
+	dto := parsedVlessDTO{
+		Name:      parsed.Name,
+		Host:      parsed.Host,
+		Port:      parsed.Port,
+		VLESSUUID: parsed.UUID,
+		VLESS:     parsed.Config,
+	}
+	b, err := json.Marshal(dto)
+	if err != nil {
+		return "", fmt.Errorf("mobile: marshal parsed VLESS URI: %w", err)
+	}
+	return string(b), nil
 }
 
 // BuildVpnPlan computes the Android VpnService.Builder interface, DNS, MTU, and split-route
@@ -135,6 +221,7 @@ func BuildVpnPlan(bypassIranLan bool, enableIPv6 bool, mtu int32) (string, error
 		}
 		plan.TunIPv6Addr = tun6.Addr().String()
 		plan.TunIPv6Prefix = tun6.Bits()
+		plan.DNSIPv6 = splitroute.TUNDNSServer6
 		plan.Routes = append(plan.Routes,
 			cidrRouteDTO{Address: "::", Prefix: 1},
 			cidrRouteDTO{Address: "8000::", Prefix: 1},

@@ -14,6 +14,11 @@ object TunnelState {
         state == CONNECTED || state == CONNECTING || state == RECONNECTING
 }
 
+object TunnelProtocol {
+    const val SSH = "ssh"
+    const val VLESS = "vless"
+}
+
 object AuthType {
     const val PASSWORD = "password"
     const val KEY = "key"
@@ -32,6 +37,102 @@ private fun JSONObject.optNonNullObject(key: String): JSONObject? =
 
 private fun JSONObject.optNonNullArray(key: String): JSONArray? =
     if (isNull(key)) null else optJSONArray(key)
+
+private fun JSONObject.optStringList(key: String): List<String> {
+    val arr = optNonNullArray(key) ?: return emptyList()
+    return buildList {
+        for (i in 0 until arr.length()) {
+            val item = arr.optString(i, "")
+            if (item.isNotEmpty() && !arr.isNull(i)) {
+                add(item)
+            }
+        }
+    }
+}
+
+data class VlessConfigDTO(
+    val flow: String = "",
+    val encryption: String = "none",
+    val network: String = "tcp",
+    val security: String = "reality",
+    val sni: String = "",
+    val fingerprint: String = "chrome",
+    val publicKey: String = "",
+    val shortId: String = "",
+    val spiderX: String = "",
+    val alpn: List<String> = emptyList(),
+    val host: String = "",
+    val path: String = "",
+    val serviceName: String = "",
+    val mode: String = "",
+    val allowInsecure: Boolean = false,
+    val enableUdp: Boolean = true,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        if (flow.isNotEmpty()) put("flow", flow)
+        if (encryption.isNotEmpty()) put("encryption", encryption)
+        put("network", network)
+        put("security", security)
+        if (sni.isNotEmpty()) put("sni", sni)
+        if (fingerprint.isNotEmpty()) put("fingerprint", fingerprint)
+        if (publicKey.isNotEmpty()) put("public_key", publicKey)
+        if (shortId.isNotEmpty()) put("short_id", shortId)
+        if (spiderX.isNotEmpty()) put("spider_x", spiderX)
+        if (alpn.isNotEmpty()) {
+            put("alpn", JSONArray().apply { alpn.forEach { put(it) } })
+        }
+        if (host.isNotEmpty()) put("host", host)
+        if (path.isNotEmpty()) put("path", path)
+        if (serviceName.isNotEmpty()) put("service_name", serviceName)
+        if (mode.isNotEmpty()) put("mode", mode)
+        if (allowInsecure) put("allow_insecure", true)
+        put("enable_udp", enableUdp)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): VlessConfigDTO {
+            if (obj == null) return VlessConfigDTO()
+            return VlessConfigDTO(
+                flow = obj.optNonNullString("flow"),
+                encryption = obj.optNonNullString("encryption", "none"),
+                network = obj.optNonNullString("network", "tcp"),
+                security = obj.optNonNullString("security", "reality"),
+                sni = obj.optNonNullString("sni"),
+                fingerprint = obj.optNonNullString("fingerprint", "chrome"),
+                publicKey = obj.optNonNullString("public_key"),
+                shortId = obj.optNonNullString("short_id"),
+                spiderX = obj.optNonNullString("spider_x"),
+                alpn = obj.optStringList("alpn"),
+                host = obj.optNonNullString("host"),
+                path = obj.optNonNullString("path"),
+                serviceName = obj.optNonNullString("service_name"),
+                mode = obj.optNonNullString("mode"),
+                allowInsecure = obj.optBoolean("allow_insecure", false),
+                enableUdp = obj.optBoolean("enable_udp", true),
+            )
+        }
+    }
+}
+
+data class ParsedVlessDTO(
+    val name: String,
+    val host: String,
+    val port: Int,
+    val vlessUuid: String,
+    val vless: VlessConfigDTO,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): ParsedVlessDTO = ParsedVlessDTO(
+            name = obj.optNonNullString("name"),
+            host = obj.optNonNullString("host"),
+            port = obj.optInt("port", 443),
+            vlessUuid = obj.optNonNullString("vless_uuid"),
+            vless = VlessConfigDTO.fromJson(obj.optNonNullObject("vless")),
+        )
+
+        fun fromJsonString(json: String): ParsedVlessDTO = fromJson(JSONObject(json))
+    }
+}
 
 data class HostKeyPinDTO(
     val algorithm: String,
@@ -54,8 +155,8 @@ data class ConnectConfigDTO(
     val profileId: String,
     val host: String,
     val port: Int,
-    val username: String,
-    val authType: String,
+    val username: String = "",
+    val authType: String = AuthType.PASSWORD,
     val password: String = "",
     val privateKey: String = "",
     val keyPassphrase: String = "",
@@ -63,8 +164,12 @@ data class ConnectConfigDTO(
     val bypassIranLan: Boolean = true,
     val enableIpv6: Boolean = true,
     val upstreamDns: List<String> = emptyList(),
+    val protocol: String = TunnelProtocol.SSH,
+    val vlessUuid: String = "",
+    val vless: VlessConfigDTO? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
+        put("protocol", protocol)
         put("profile_id", profileId)
         put("host", host)
         put("port", port)
@@ -74,6 +179,8 @@ data class ConnectConfigDTO(
         put("private_key", privateKey)
         put("key_passphrase", keyPassphrase)
         put("pinned_host_key", pinnedHostKey?.toJson() ?: JSONObject.NULL)
+        if (vlessUuid.isNotBlank()) put("vless_uuid", vlessUuid)
+        if (vless != null) put("vless", vless.toJson())
         put("bypass_iran_lan", bypassIranLan)
         put("enable_ipv6", enableIpv6)
         put("upstream_dns", JSONArray().apply { upstreamDns.forEach { put(it) } })
@@ -83,17 +190,7 @@ data class ConnectConfigDTO(
 
     companion object {
         fun fromJson(obj: JSONObject): ConnectConfigDTO {
-            val dnsArr = obj.optNonNullArray("upstream_dns")
-            val dnsList = buildList {
-                if (dnsArr != null) {
-                    for (i in 0 until dnsArr.length()) {
-                        val item = dnsArr.optString(i, "")
-                        if (item.isNotEmpty() && !dnsArr.isNull(i)) {
-                            add(item)
-                        }
-                    }
-                }
-            }
+            val dnsList = obj.optStringList("upstream_dns")
             return ConnectConfigDTO(
                 profileId = obj.optNonNullString("profile_id"),
                 host = obj.optNonNullString("host"),
@@ -107,6 +204,9 @@ data class ConnectConfigDTO(
                 bypassIranLan = obj.optBoolean("bypass_iran_lan", true),
                 enableIpv6 = obj.optBoolean("enable_ipv6", false),
                 upstreamDns = dnsList,
+                protocol = obj.optNonNullString("protocol", TunnelProtocol.SSH).ifBlank { TunnelProtocol.SSH },
+                vlessUuid = obj.optNonNullString("vless_uuid"),
+                vless = obj.optNonNullObject("vless")?.let(VlessConfigDTO::fromJson),
             )
         }
 
@@ -150,8 +250,10 @@ data class StatusDTO(
     val tunAttached: Boolean = false,
     val bypassIranLan: Boolean = true,
     val lastError: ErrorDTO? = null,
+    val protocol: String = TunnelProtocol.SSH,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
+        put("protocol", protocol)
         put("state", state)
         put("profile_id", profileId)
         put("attempt", attempt)
@@ -180,6 +282,7 @@ data class StatusDTO(
             tunAttached = obj.optBoolean("tun_attached", false),
             bypassIranLan = obj.optBoolean("bypass_iran_lan", true),
             lastError = obj.optNonNullObject("last_error")?.let(ErrorDTO::fromJson),
+            protocol = obj.optNonNullString("protocol", TunnelProtocol.SSH).ifBlank { TunnelProtocol.SSH },
         )
 
         fun fromJsonString(json: String): StatusDTO = fromJson(JSONObject(json))
@@ -283,6 +386,7 @@ data class VPNPlanDTO(
     val dnsIpv4: String,
     val mtu: Int,
     val routes: List<CIDRRouteDTO>,
+    val dnsIpv6: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("tun_ipv4_addr", tunIpv4Addr)
@@ -290,6 +394,7 @@ data class VPNPlanDTO(
         if (tunIpv6Addr.isNotEmpty()) put("tun_ipv6_addr", tunIpv6Addr)
         if (tunIpv6Prefix > 0) put("tun_ipv6_prefix", tunIpv6Prefix)
         put("dns_ipv4", dnsIpv4)
+        if (dnsIpv6.isNotEmpty()) put("dns_ipv6", dnsIpv6)
         put("mtu", mtu)
         put("routes", JSONArray().apply { routes.forEach { put(it.toJson()) } })
     }
@@ -313,6 +418,7 @@ data class VPNPlanDTO(
                 dnsIpv4 = obj.optNonNullString("dns_ipv4"),
                 mtu = obj.optInt("mtu", 1500),
                 routes = routes,
+                dnsIpv6 = obj.optNonNullString("dns_ipv6"),
             )
         }
 
@@ -324,11 +430,19 @@ data class ShareLinkMetaDTO(
     val version: Int,
     val mode: String,
     val hasHostKey: Boolean,
+    val protocol: String = TunnelProtocol.SSH,
+    val name: String = "",
+    val host: String = "",
+    val port: Int = 0,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("version", version)
         put("mode", mode)
         put("has_host_key", hasHostKey)
+        put("protocol", protocol)
+        if (name.isNotEmpty()) put("name", name)
+        if (host.isNotEmpty()) put("host", host)
+        if (port > 0) put("port", port)
     }
 
     companion object {
@@ -336,6 +450,10 @@ data class ShareLinkMetaDTO(
             version = obj.optInt("version", 1),
             mode = obj.optNonNullString("mode"),
             hasHostKey = obj.optBoolean("has_host_key", false),
+            protocol = obj.optNonNullString("protocol", TunnelProtocol.SSH).ifBlank { TunnelProtocol.SSH },
+            name = obj.optNonNullString("name"),
+            host = obj.optNonNullString("host"),
+            port = obj.optInt("port", 0),
         )
 
         fun fromJsonString(json: String): ShareLinkMetaDTO = fromJson(JSONObject(json))
@@ -363,14 +481,18 @@ data class SharePayloadDTO(
     val name: String,
     val host: String,
     val port: Int,
-    val user: String,
-    val authType: String,
-    val secret: String,
+    val user: String = "",
+    val authType: String = AuthType.PASSWORD,
+    val secret: String = "",
     val keyPassphrase: String = "",
     val hostKey: ShareHostKeyDTO? = null,
     val mode: String = "",
+    val protocol: String = TunnelProtocol.SSH,
+    val vlessUuid: String = "",
+    val vless: VlessConfigDTO? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
+        put("protocol", protocol)
         put("name", name)
         put("host", host)
         put("port", port)
@@ -379,6 +501,8 @@ data class SharePayloadDTO(
         put("secret", secret)
         if (keyPassphrase.isNotEmpty()) put("key_passphrase", keyPassphrase)
         if (hostKey != null) put("host_key", hostKey.toJson())
+        if (vlessUuid.isNotEmpty()) put("vless_uuid", vlessUuid)
+        if (vless != null) put("vless", vless.toJson())
         if (mode.isNotEmpty()) put("mode", mode)
     }
 
@@ -395,6 +519,9 @@ data class SharePayloadDTO(
             keyPassphrase = obj.optNonNullString("key_passphrase"),
             hostKey = obj.optNonNullObject("host_key")?.let(ShareHostKeyDTO::fromJson),
             mode = obj.optNonNullString("mode"),
+            protocol = obj.optNonNullString("protocol", TunnelProtocol.SSH).ifBlank { TunnelProtocol.SSH },
+            vlessUuid = obj.optNonNullString("vless_uuid"),
+            vless = obj.optNonNullObject("vless")?.let(VlessConfigDTO::fromJson),
         )
 
         fun fromJsonString(json: String): SharePayloadDTO = fromJson(JSONObject(json))
@@ -410,16 +537,28 @@ data class Profile(
     val name: String,
     val host: String,
     val port: Int = 22,
-    val username: String,
+    val username: String = "",
     val authType: String = AuthType.PASSWORD,
     val bypassIranLan: Boolean = true,
     val pinnedHostKey: HostKeyPinDTO? = null,
     val createdAtUnix: Long = 0L,
     val updatedAtUnix: Long = 0L,
+    val protocol: String = TunnelProtocol.SSH,
+    val vless: VlessConfigDTO? = null,
 ) {
+    fun isVless(): Boolean = protocol.equals(TunnelProtocol.VLESS, ignoreCase = true)
+
+    fun displaySummary(): String = if (isVless()) {
+        val sec = vless?.security?.uppercase()?.ifBlank { "NONE" } ?: "NONE"
+        "VLESS ($sec) • $host:$port"
+    } else {
+        "$username@$host:$port"
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("name", name)
+        put("protocol", protocol)
         put("host", host)
         put("port", port)
         put("username", username)
@@ -427,6 +566,9 @@ data class Profile(
         put("bypass_iran_lan", bypassIranLan)
         if (pinnedHostKey != null) {
             put("pinned_host_key", pinnedHostKey.toJson())
+        }
+        if (vless != null) {
+            put("vless", vless.toJson())
         }
         put("created_at_unix", createdAtUnix)
         put("updated_at_unix", updatedAtUnix)
@@ -444,6 +586,8 @@ data class Profile(
             pinnedHostKey = obj.optNonNullObject("pinned_host_key")?.let(HostKeyPinDTO::fromJson),
             createdAtUnix = obj.optLong("created_at_unix", 0L),
             updatedAtUnix = obj.optLong("updated_at_unix", 0L),
+            protocol = obj.optNonNullString("protocol", TunnelProtocol.SSH).ifBlank { TunnelProtocol.SSH },
+            vless = obj.optNonNullObject("vless")?.let(VlessConfigDTO::fromJson),
         )
     }
 }
@@ -455,11 +599,13 @@ data class ProfileSecrets(
     val password: String = "",
     val privateKey: String = "",
     val keyPassphrase: String = "",
+    val vlessUuid: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("password", password)
         put("private_key", privateKey)
         put("key_passphrase", keyPassphrase)
+        if (vlessUuid.isNotEmpty()) put("vless_uuid", vlessUuid)
     }
 
     fun toJsonString(): String = toJson().toString()
@@ -469,6 +615,7 @@ data class ProfileSecrets(
             password = obj.optNonNullString("password"),
             privateKey = obj.optNonNullString("private_key"),
             keyPassphrase = obj.optNonNullString("key_passphrase"),
+            vlessUuid = obj.optNonNullString("vless_uuid"),
         )
 
         fun fromJsonString(json: String): ProfileSecrets = fromJson(JSONObject(json))

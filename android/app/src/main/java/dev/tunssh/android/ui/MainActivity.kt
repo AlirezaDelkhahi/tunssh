@@ -104,10 +104,10 @@ class MainActivity : ComponentActivity() {
                 decodeQrFromImageUri(uri)
             }
             val trimmed = decoded?.trim()
-            if (!trimmed.isNullOrEmpty() && trimmed.startsWith("sshtun://", ignoreCase = true)) {
+            if (!trimmed.isNullOrEmpty() && isSupportedShareUri(trimmed)) {
                 pickedQrLinkState = trimmed
             } else {
-                viewModel.showToast("No valid sshtun:// QR code found in image")
+                viewModel.showToast("No tunssh or vless:// QR code found in image")
             }
         }
     }
@@ -115,7 +115,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val canvasColor = AndroidColor.parseColor("#0B0F17")
+        val canvasColor = AndroidColor.parseColor("#0B111E")
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(canvasColor),
             navigationBarStyle = SystemBarStyle.dark(canvasColor),
@@ -175,11 +175,17 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_VIEW) {
             val data = intent.data
-            if (data != null && "sshtun".equals(data.scheme, ignoreCase = true)) {
+            if (data != null && isSupportedShareScheme(data.scheme)) {
                 viewModel.setPendingDeepLink(data.toString())
             }
         }
     }
+
+    private fun isSupportedShareScheme(scheme: String?): Boolean =
+        "sshtun".equals(scheme, ignoreCase = true) || "vless".equals(scheme, ignoreCase = true)
+
+    private fun isSupportedShareUri(raw: String): Boolean =
+        raw.startsWith("sshtun://", ignoreCase = true) || raw.startsWith("vless://", ignoreCase = true)
 
     private fun requestConnectFlow(profileId: String) {
         pendingConnectProfileId = profileId

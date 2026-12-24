@@ -369,7 +369,7 @@ class TunSshVpnService : VpnService() {
                     gen = gen,
                     profileId = requestedProfileId,
                     code = "ERR_PROFILE_NOT_FOUND",
-                    message = "No SSH profile is available.",
+                    message = "No server profile is available.",
                     actionHint = "Create or select a server profile before connecting.",
                     retryable = false,
                 )
@@ -387,11 +387,11 @@ class TunSshVpnService : VpnService() {
             activeEnableIpv6 = config.enableIpv6
             activeDisallowedPackages = settings.disallowedPackages
 
-            // Phase 1: Establish SSH session BEFORE VpnService.Builder.establish().
-            // If ConnectSsh fails (TOFU prompt, host-key mismatch, auth error, network error),
+            // Phase 1: Establish tunnel session BEFORE VpnService.Builder.establish().
+            // If Connect fails (TOFU prompt, host-key mismatch, auth/VLESS error, network error),
             // we tear down without ever creating a TUN interface while preserving ErrorDTO.
             try {
-                engine.connectSsh(
+                engine.connect(
                     config.toJsonString(),
                     SocketProtector { fd -> protect(fd) },
                 )
@@ -407,7 +407,7 @@ class TunSshVpnService : VpnService() {
                 } else {
                     ErrorDTO(
                         code = "ERR_NETWORK",
-                        message = e.message ?: "SSH connection failed",
+                        message = e.message ?: "Tunnel connection failed",
                         actionHint = "Verify server address, port, credentials, and internet access.",
                         retryable = true,
                     )
@@ -514,6 +514,9 @@ class TunSshVpnService : VpnService() {
 
         if (plan.tunIpv6Addr.isNotBlank() && plan.tunIpv6Prefix > 0) {
             builder.addAddress(plan.tunIpv6Addr, plan.tunIpv6Prefix)
+            if (plan.dnsIpv6.isNotBlank()) {
+                builder.addDnsServer(plan.dnsIpv6)
+            }
         }
 
         for (route in plan.routes) {
@@ -723,7 +726,7 @@ class TunSshVpnService : VpnService() {
                 "↓ $rx  ↑ $tx"
             }
         } else {
-            activeHostLabel.ifBlank { "Establishing SSH tunnel..." }
+            activeHostLabel.ifBlank { "Establishing tunnel..." }
         }
         updateNotificationText(stateLabel, body)
     }
@@ -746,7 +749,7 @@ class TunSshVpnService : VpnService() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_vpn_notification)
             .setContentTitle("tunssh • $titleState")
-            .setContentText(body.ifBlank { "SSH TUN active" })
+            .setContentText(body.ifBlank { "TUN active" })
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)

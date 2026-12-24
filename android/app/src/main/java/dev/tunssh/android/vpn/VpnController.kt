@@ -8,6 +8,7 @@ import android.service.quicksettings.TileService
 import androidx.core.content.ContextCompat
 import dev.tunssh.android.model.HostKeyPromptDTO
 import dev.tunssh.android.model.LogEntryDTO
+import dev.tunssh.android.model.ParsedVlessDTO
 import dev.tunssh.android.model.ShareLinkMetaDTO
 import dev.tunssh.android.model.SharePayloadDTO
 import dev.tunssh.android.model.StatusDTO
@@ -105,6 +106,10 @@ object VpnController {
         allowPlain: Boolean,
     ): String {
         return Mobile.encodeShareLink(payload.toJsonString(), passphrase, allowPlain)
+    }
+
+    fun parseVlessUri(rawUri: String): ParsedVlessDTO {
+        return ParsedVlessDTO.fromJsonString(Mobile.parseVlessUri(rawUri))
     }
 
     fun clearHostKeyPrompt() {
